@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import inspect
+import logging
 import os
 import sys
 import time
@@ -11,6 +12,8 @@ from redis.exceptions import RedisError
 
 from Emilia.config import Config
 from Emilia.services.plugins import plugin_config
+
+_error_channel_handler = None
 
 HEARTBEAT_FILE = Path("/tmp/emilia_heartbeat")
 
@@ -91,6 +94,8 @@ async def _shutdown() -> None:
     youtube = sys.modules.get("Emilia.modules.music.core.youtube")
     if youtube:
         await run_step("youtube executors", youtube.shutdown_youtube)
+    if _error_channel_handler is not None:
+        await run_step("error channel", _error_channel_handler.aclose)
     await run_step("main bot", lambda: stop_client(pgram))
     users = sys.modules.get("Emilia.database.users")
     if users:
@@ -112,6 +117,7 @@ async def _shutdown() -> None:
 
 
 async def main() -> None:
+    global _error_channel_handler
     from pyrogram import idle
 
     HEARTBEAT_FILE.unlink(missing_ok=True)
@@ -133,6 +139,10 @@ async def main() -> None:
         import_modules()
         await WRITE_BUFFER.start()
         await asyncio.wait_for(pgram.start(), timeout=Config.CLONE_START_TIMEOUT)
+        from Emilia.utils.errors import ErrorChannelHandler
+
+        _error_channel_handler = ErrorChannelHandler()
+        logging.getLogger().addHandler(_error_channel_handler)
         Config.BOT_USERNAME = pgram.me.username or Config.BOT_USERNAME
         flush_pending_handlers()
         scheduler.start()

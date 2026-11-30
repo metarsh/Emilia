@@ -6,7 +6,7 @@ from logging.handlers import QueueHandler, QueueListener
 from pyrogram.errors import RPCError
 
 from Emilia.config import Config
-from Emilia.utils.trace import TRACE_ID
+from Emilia.utils.trace import COMMAND_ERRORS, TRACE_ID
 
 _TOKEN = re.compile(r"(?:bot)?\d{5,15}:[A-Za-z0-9_-]{20,}")
 _URI = re.compile(r"((?:mongodb(?:\+srv)?|rediss?|postgres(?:ql)?)://)[^\s\"']+")
@@ -41,6 +41,9 @@ def redact(message: str) -> str:
 
 class RedactingQueueHandler(QueueHandler):
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        errors = COMMAND_ERRORS.get()
+        if record.levelno >= logging.ERROR and errors is not None:
+            errors.append(record.name)
         prepared = super().prepare(record)
         prepared.msg = redact(prepared.getMessage())
         if TRACE_ID.get():

@@ -99,7 +99,7 @@ from Emilia.utils.chat_status import is_user_admin
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.command_policy import check_chat_scope
 from Emilia.utils.decorators import anonadmin_checker
-from Emilia.utils.errors import report_error
+from Emilia.utils.errors import UserFacingError, report_error
 from Emilia.utils.menu_guard import CallbackAccess, claim_tap
 from Emilia.utils.message_actor import message_actor
 from Emilia.utils.tasks import spawn
@@ -593,7 +593,7 @@ async def _prefetch_and_update(chat_id, track_key, url, is_video):
                     )
                     break
     except Exception as exc:
-        LOGGER.debug("[Music] Prefetch failed for %s: %s", track_key, exc)
+        await report_error("music.prefetch", exc, track=track_key)
 
 
 async def prefetch_next(chat_id):
@@ -937,8 +937,12 @@ async def menu_choose_cb(client, query):
     except ValueError as ve:
         return await query.message.reply_text(tr("admin.dare_dare", dare=ve))
     except Exception as e:
-        LOGGER.error("Failed to resolve audio: %s", e, exc_info=True)
-        return await query.message.reply_text(tr("music.failed_to_download_track_try_again"))
+        await report_error("music.resolve_audio", e, chat_id=query.message.chat.id)
+        return await query.message.reply_text(
+            str(e)
+            if isinstance(e, UserFacingError)
+            else tr("music.failed_to_download_track_try_again")
+        )
 
     await _start_playback(
         query.message.chat.id,
@@ -1403,7 +1407,11 @@ async def play_command(client: Client, message: Message):
             return await message.reply_text(tr("findanime.no_results_found"))
         except Exception as e:
             await report_error("music.play_command", e, chat_id=chat_id, query=query)
-            return await message.reply_text(tr("music.i_couldn_t_load_that_track_please"))
+            return await message.reply_text(
+                str(e)
+                if isinstance(e, UserFacingError)
+                else tr("music.i_couldn_t_load_that_track_please")
+            )
 
         await _start_playback(chat_id, track_info, mention, reply_message=message, user_id=user_id)
 

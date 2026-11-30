@@ -5,6 +5,7 @@ import re
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -23,6 +24,7 @@ from Emilia.modules.music.utils.store import (
     set_cached_media,
     set_cached_meta,
 )
+from Emilia.utils.errors import UserFacingError
 from Emilia.utils.tasks import spawn
 
 LOGGER = logging.getLogger(__name__)
@@ -32,6 +34,18 @@ _search_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="YTSearc
 _download_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="YTDownload")
 _COOKIES = Config.COOKIES_FILE
 _STOPPING = threading.Event()
+
+
+class YoutubeLogger:
+    def debug(self, message):
+        LOGGER.debug("[yt-dlp] %s", message)
+
+    def warning(self, message):
+        LOGGER.warning("[yt-dlp] %s", message)
+
+    def error(self, message):
+        # The operation reports the final failure with its original exception.
+        LOGGER.warning("[yt-dlp] %s", message)
 
 
 class ReadOnlyCookieYoutubeDL(yt_dlp.YoutubeDL):
@@ -66,7 +80,8 @@ def _build_ydl_opts(extract_audio=True, is_video=False, use_cookies=True, *, can
 
     opts = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
+        "logger": YoutubeLogger(),
         "cookiefile": _COOKIES if (use_cookies and _COOKIES and os.path.isfile(_COOKIES)) else None,
         "noplaylist": True,
         "extract_flat": "in_playlist",
@@ -82,18 +97,6 @@ def _build_ydl_opts(extract_audio=True, is_video=False, use_cookies=True, *, can
         "match_filter": check_cancelled,
         "progress_hooks": [check_progress],
         "postprocessor_hooks": [check_cancelled],
-        "extractor_args": {
-            "youtube": {
-                "player_client": [
-                    "web_safari",
-                    "tv_downgraded",
-                    "android_vr",
-                    "mweb",
-                    "web",
-                    "ios",
-                ],
-            }
-        },
     }
     if is_video:
         opts.update(
@@ -146,7 +149,7 @@ async def _yt_run(func, *args, executor=None, **kwargs):
             raise yt_dlp.utils.DownloadError("YouTube operation cancelled")
         return func(*args, cancel_event=cancel_event, **kwargs)
 
-    worker = loop.run_in_executor(pool, run)
+    worker = loop.run_in_executor(pool, copy_context().run, run)
     worker.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
     timeout = (
         Config.MUSIC_DOWNLOAD_TIMEOUT
@@ -189,9 +192,8 @@ async def search_youtube(query: str, limit: int = 8):
                 }
             )
         return candidates
-    except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError) as e:
-        LOGGER.warning("[Music] YouTube search failed: %s", e)
-        return []
+    except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError, TimeoutError) as e:
+        raise UserFacingError("music.source_unavailable") from e
 
 
 async def get_yt_metadata_from_url(url: str):
@@ -218,9 +220,8 @@ async def get_yt_metadata_from_url(url: str):
             "webpage_url": info.get("webpage_url", f"https://www.youtube.com/watch?v={vid}"),
             "source": "youtube",
         }
-    except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError) as e:
-        LOGGER.warning("[Music] YouTube metadata fetch failed: %s", e)
-        return None
+    except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError, TimeoutError) as e:
+        raise UserFacingError("music.source_unavailable") from e
 
 
 async def download_youtube_audio(
@@ -271,11 +272,9 @@ async def download_youtube_audio(
                 raise ValueError("Invalid downloaded music path")
             LOGGER.info("[Music] Downloaded %s to %s (%d bytes)", video_id, local_path, size)
             return local_path
-        LOGGER.error("[Music] YouTube download failed: file not found after download")
-    except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError, ValueError) as e:
-        LOGGER.error("[Music] YouTube download failed for %s: %s", video_id, e)
-
-    return None
+        raise OSError("YouTube download returned no existing media file")
+    except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError, ValueError, TimeoutError) as e:
+        raise UserFacingError("music.source_unavailable") from e
 
 
 async def _upload_to_event_logs(
@@ -561,7 +560,7 @@ async def get_playlist_tracks(playlist_id: str, limit: int = 100):
 
     try:
         return await _yt_run(_fetch)
-    except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError) as e:
+    except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError, TimeoutError) as e:
         LOGGER.warning("[Music] YouTube playlist fetch failed: %s", e)
         return []
 
@@ -614,7 +613,7 @@ async def get_related_tracks(video_id: str, limit: int = 25) -> list[dict]:
         if results:
             await set_cached_meta(cache_key, results)
         return results or []
-    except (yt_dlp.utils.YoutubeDLError, RedisError, OSError, RuntimeError) as e:
+    except (yt_dlp.utils.YoutubeDLError, RedisError, OSError, RuntimeError, TimeoutError) as e:
         LOGGER.warning("[Music] YouTube related tracks fetch failed for %s: %s", video_id, e)
         return []
 

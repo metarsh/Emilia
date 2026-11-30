@@ -1,3 +1,4 @@
+import html
 import itertools
 import re
 import time
@@ -26,10 +27,15 @@ from Emilia.utils.client_context import bot_username
 from Emilia.utils.command_help import COMMAND_HELP, attach_command_help, reply_usage
 from Emilia.utils.command_policy import CHAT_SCOPES, check_chat_scope, enforce_rate_limit
 from Emilia.utils.connections import ConnectionAccessDenied
-from Emilia.utils.errors import forward_traceback, telegram_error_text
+from Emilia.utils.errors import (
+    UserFacingError,
+    forward_traceback,
+    report_error,
+    telegram_error_text,
+)
 from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.metrics import track_command
-from Emilia.utils.trace import TRACE_ID
+from Emilia.utils.trace import COMMAND_ERRORS, TRACE_ID
 
 DISABLE_COMMANDS = []
 CONNECTED_COMMANDS = {}
@@ -83,6 +89,8 @@ def unified_wrapper(
             "message_id": message_id,
             "trace": trace,
         }
+        command_errors = []
+        errors_token = COMMAND_ERRORS.set(command_errors)
         trace_token = TRACE_ID.set(trace)
         help_token = COMMAND_HELP.set(func if hasattr(func, "usage") else COMMAND_HELP.get())
 
@@ -132,6 +140,7 @@ def unified_wrapper(
         except pyrogram.errors.MessageNotModified:
             return
         except ChatWriteForbidden as e:
+            await report_error(command_name, e, **metadata)
             LOGGER.warning(
                 "command_write_forbidden",
                 extra={
@@ -147,6 +156,7 @@ def unified_wrapper(
         except Exception as e:
             error_text = telegram_error_text(e)
             if error_text:
+                await report_error(command_name, e, **metadata)
                 LOGGER.warning(
                     "command_rejected",
                     extra={"emilia": {**metadata, "event": "command_rejected", "error": str(e)}},
@@ -156,20 +166,21 @@ def unified_wrapper(
                         await update.answer(error_text, show_alert=True)
                     elif command_name != "inline_query":
                         await update.reply_text(error_text)
-                except pyrogram.errors.RPCError:
-                    pass
+                except pyrogram.errors.RPCError as reply_error:
+                    await report_error("command.reply", reply_error, **metadata)
                 return
             error_traceback = traceback.format_exc()
             LOGGER.error(
                 "command_error",
                 extra={
+                    "error_forwarded": True,
                     "emilia": {
                         **metadata,
                         "event": "command_error",
                         "duration": time.perf_counter() - start_time,
                         "error": str(e),
                         "traceback": error_traceback,
-                    }
+                    },
                 },
             )
             await forward_traceback(
@@ -179,18 +190,26 @@ def unified_wrapper(
             )
             try:
                 if command_name == "callback_query":
-                    await update.answer(tr("custom_filter.something_went_wrong"), show_alert=False)
+                    await update.answer(
+                        str(e)
+                        if isinstance(e, UserFacingError)
+                        else tr("custom_filter.something_went_wrong"),
+                        show_alert=True,
+                    )
                 elif command_name != "inline_query":
                     await update.reply_text(
-                        tr("custom_filter.something_went_wrong_running_that_command_the")
+                        html.escape(str(e))
+                        if isinstance(e, UserFacingError)
+                        else tr("custom_filter.something_went_wrong_running_that_command_the")
                     )
-            except pyrogram.errors.RPCError:
-                pass
+            except pyrogram.errors.RPCError as reply_error:
+                await report_error("command.reply", reply_error, **metadata)
             return
         finally:
             restore_context(message, previous_context)
             reset_ad_context(ad_token)
             TRACE_ID.reset(trace_token)
+            COMMAND_ERRORS.reset(errors_token)
             COMMAND_HELP.reset(help_token)
             try:
                 await track_command(command_name)
@@ -206,11 +225,13 @@ def unified_wrapper(
         payload = {
             "emilia": {
                 **metadata,
-                "event": "command_success",
+                "event": "command_failed" if command_errors else "command_success",
                 "duration": duration,
             }
         }
-        if duration > 2.0:
+        if command_errors:
+            LOGGER.info("command_failed", extra=payload)
+        elif duration > 2.0:
             LOGGER.info("command_slow", extra=payload)
         else:
             LOGGER.debug("command_success", extra=payload)

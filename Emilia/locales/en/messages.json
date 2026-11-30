@@ -1301,6 +1301,7 @@
   "music.failed_to_download_media_please_try_again": "Failed to download media. Please try again.",
   "music.failed_to_download_track_try_again": "Failed to download track. Try again.",
   "music.i_couldn_t_find_or_start_the": "I couldn't find or start the voice chat. Start it manually, then try again.",
+  "music.source_unavailable": "I couldn't load this track from YouTube. Please try again later or send an audio file.",
   "music.i_couldn_t_load_that_track_please": "I couldn't load that track. Please try again.",
   "music.i_couldn_t_start_or_join_the": "I couldn't start or join the voice chat. Start it manually, or grant the music assistant permission to manage video chats.",
   "music.i_couldn_t_start_the_first_track": "I couldn't start the first track. The rest is queued — use /skip to move on.",
