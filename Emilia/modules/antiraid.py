@@ -157,34 +157,21 @@ async def toggle_antiraid(client, message):
 @anonadmin_checker
 @log_to_channel
 async def set_antiraid_duration(client, message):
-    chat_id = effective_chat_id(message)
-    title = effective_chat(message).title
-    sender_id = actor_id(message) if actor_user(message) else None
-    if not await check_user(
-        message, chat_id=chat_id, user_id=sender_id, privileges="can_change_info"
-    ):
-        return
-    try:
-        # Extract the duration from the command arguments
-        duration = int((message.text or "").split(" ")[1])
-        if duration <= 0:
-            return await message.reply_text(
-                tr("antiraid.invalid_duration_make_sure_it_is_positive")
-            )
-        await atomic_upsert(collection, {"_id": chat_id}, {"$set": {"antiraid_duration": duration}})
-        await message.reply_text(
-            tr("antiraid.antiraid_duration_set_hours", duration=duration, title=title)
-        )
-        return "ANTIRAID_DURATION", None, None
-    except (ValueError, IndexError):
-        # Invalid or no duration provided, use the default antiraid duration
-        await reply_usage(message)
+    return await _set_duration(
+        message, "antiraid_duration", "antiraid.antiraid_duration_set_hours", "ANTIRAID_DURATION"
+    )
 
 
 @command("raidactiontime", chat_scope="group", allow_connected=True)
 @anonadmin_checker
 @log_to_channel
 async def set_raid_action_time(client, message):
+    return await _set_duration(
+        message, "raid_action_time", "antiraid.raid_action_time_set_hours", "RAID_ACTION_TIME"
+    )
+
+
+async def _set_duration(message, field, reply, log_action):
     chat_id = effective_chat_id(message)
     title = effective_chat(message).title
     sender_id = actor_id(message) if actor_user(message) else None
@@ -192,21 +179,16 @@ async def set_raid_action_time(client, message):
         message, chat_id=chat_id, user_id=sender_id, privileges="can_change_info"
     ):
         return
-
     try:
-        # Extract the time from the command arguments
-        time = int((message.text or "").split(" ")[1])
-        if time <= 0:
+        duration = int((message.text or "").split(" ")[1])
+        if duration <= 0:
             return await message.reply_text(
                 tr("antiraid.invalid_duration_make_sure_it_is_positive")
             )
-        await atomic_upsert(collection, {"_id": chat_id}, {"$set": {"raid_action_time": time}})
-        await message.reply_text(
-            tr("antiraid.raid_action_time_set_hours", duration=time, title=title)
-        )
-        return "RAID_ACTION_TIME", None, None
+        await atomic_upsert(collection, {"_id": chat_id}, {"$set": {field: duration}})
+        await message.reply_text(tr(reply, duration=duration, title=title))
+        return log_action, None, None
     except (ValueError, IndexError):
-        # Invalid or no time provided, use the default raid action time
         await reply_usage(message)
 
 

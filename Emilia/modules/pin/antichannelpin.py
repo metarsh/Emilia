@@ -4,7 +4,6 @@ from Emilia.custom_filter import command
 from Emilia.database.pin import (
     antichannelpin_db,
     get_antichannelpin,
-    get_cleanlinked,
 )
 from Emilia.locales import tr
 from Emilia.utils.chat_context import effective_chat, effective_chat_id
@@ -24,24 +23,22 @@ async def antichannelpin(client, message):
     if not await check_admins(message, privileges="can_pin_messages"):
         return
 
-    if len(message.text.split()) >= 2:
-        args = message.text.split()[1]
+    words = message.text.split()
+    if len(words) >= 2:
+        args = words[1]
         if args in ANTICHANNELPIN_TRUE:
-            CLEAN_LINKED = await get_cleanlinked(chat_id)
-            if not CLEAN_LINKED:
+            if await antichannelpin_db(chat_id, True):
                 await message.reply(
                     tr("antichannelpin.enabled_anti_channel_pins_automatic_pins_from")
                 )
-                await antichannelpin_db(chat_id, True)
-
             else:
                 await message.reply(
                     tr("antichannelpin.antichannelpin_and_cleanlinked_can_t_be_enabled")
                 )
 
         elif args in ANTICHANNELPIN_FALSE:
-            await message.reply(tr("antichannelpin.disabled_anti_channel_pins_automatic_pins_from"))
             await antichannelpin_db(chat_id, False)
+            await message.reply(tr("antichannelpin.disabled_anti_channel_pins_automatic_pins_from"))
         else:
             await message.reply(tr("errors.invalid_toggle"))
 

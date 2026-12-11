@@ -1,15 +1,17 @@
 import asyncio
 import logging
 import traceback
+from contextvars import ContextVar
 
 from pyrogram import errors
 from pyrogram.enums import ParseMode
 
 from Emilia.config import Config
 from Emilia.locales import tr
-from Emilia.utils.logging import redact
+from Emilia.utils.logging import is_transport_attempt, redact
 
 LOGGER = logging.getLogger("Emilia")
+_DELIVERING_ALERT = ContextVar("delivering_error_alert", default=False)
 
 _TELEGRAM_ERRORS = {
     errors.ChatSendPlainForbidden: "permissions.bot_send_text_required",
@@ -28,6 +30,10 @@ _TELEGRAM_ERRORS = {
     errors.ChatNotModified: "errors.chat_title_unchanged",
     errors.TopicDeleted: "errors.topic_deleted",
     errors.ChannelInvalid: "errors.chat_unavailable",
+    errors.ChannelPrivate: "errors.chat_unavailable",
+    errors.PeerIdInvalid: "errors.peer_unavailable",
+    errors.MessageDeleteForbidden: "admin.message_delete_forbidden",
+    errors.UserAdminInvalid: "permissions.cannot_target_admin",
     errors.UserIdInvalid: "errors.user_unavailable",
 }
 
@@ -62,6 +68,16 @@ async def forward_traceback(scope: str, tb: str, detail: str = "") -> None:
     if not Config.EVENT_LOGS:
         LOGGER.warning("Error channel is not configured; error retained in local logs")
         return
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, ErrorChannelHandler) and handler.accepting:
+            handler.enqueue(scope, redact(tb), redact(detail))
+            return
+    await _deliver_traceback(scope, tb, detail)
+
+
+async def _deliver_traceback(scope: str, tb: str, detail: str) -> bool:
+    if not Config.EVENT_LOGS:
+        return False
     header = f"#ERROR #{redact(scope).upper().replace('.', '_')[:100]}"
     if detail:
         header += f"\n{redact(detail)[:500]}"
@@ -74,6 +90,7 @@ async def forward_traceback(scope: str, tb: str, detail: str = "") -> None:
         .encode("utf-16-le", errors="replace")[-6400:]
         .decode("utf-16-le", errors="ignore")
     )
+    token = _DELIVERING_ALERT.set(True)
     try:
         from Emilia.application import pgram
 
@@ -85,6 +102,10 @@ async def forward_traceback(scope: str, tb: str, detail: str = "") -> None:
             )
     except Exception as error:
         LOGGER.warning("[%s] could not reach the log channel: %s", scope, error)
+        return False
+    finally:
+        _DELIVERING_ALERT.reset(token)
+    return True
 
 
 class UserFacingError(RuntimeError):
@@ -104,27 +125,55 @@ class ErrorChannelHandler(logging.Handler):
         self.queue = asyncio.Queue(maxsize=1000)
         self.worker = self.loop.create_task(self._forward(), name="error_channel")
         self.accepting = True
+        self.delivered = self.failed = self.dropped = 0
+        self._last_overflow = float("-inf")
+
+    def status(self):
+        return {
+            "queued": self.queue.qsize(),
+            "sent": self.delivered,
+            "failed": self.failed,
+            "dropped": self.dropped,
+        }
 
     def emit(self, record):
-        if not self.accepting or getattr(record, "error_forwarded", False):
+        if (
+            not self.accepting
+            or _DELIVERING_ALERT.get()
+            or getattr(record, "error_forwarded", False)
+        ):
+            return
+        if is_transport_attempt(record):
             return
         from Emilia.utils.trace import TRACE_ID
 
         text = logging.Formatter().format(record)
         detail = f"logger={record.name} trace={TRACE_ID.get()}"
-        self.loop.call_soon_threadsafe(self._enqueue, redact(text), detail)
+        self.enqueue("logged_error", redact(text), detail)
 
-    def _enqueue(self, text, detail):
+    def enqueue(self, scope, text, detail):
+        self.loop.call_soon_threadsafe(self._enqueue, scope, text, detail)
+
+    def _enqueue(self, scope, text, detail):
         try:
-            self.queue.put_nowait((text, detail))
+            self.queue.put_nowait((scope, text, detail))
         except asyncio.QueueFull:
-            LOGGER.warning("Error channel queue full; error retained in local logs")
+            self.dropped += 1
+            now = self.loop.time()
+            if now - self._last_overflow >= 60:
+                self._last_overflow = now
+                LOGGER.warning(
+                    "Error channel queue full (dropped=%s); see local logs", self.dropped
+                )
 
     async def _forward(self):
         while True:
-            text, detail = await self.queue.get()
+            scope, text, detail = await self.queue.get()
             try:
-                await forward_traceback("logged_error", text, detail)
+                if await _deliver_traceback(scope, text, detail):
+                    self.delivered += 1
+                else:
+                    self.failed += 1
             finally:
                 self.queue.task_done()
 

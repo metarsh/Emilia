@@ -4,11 +4,9 @@ import html
 import os
 import uuid
 from datetime import UTC, datetime
-from io import StringIO
 from pathlib import Path
 from xml.etree.ElementTree import Element, tostring
 
-import orjson
 from pyrogram.enums import ButtonStyle, ChatType, ParseMode
 from pyrogram.errors import RPCError
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -19,6 +17,8 @@ from Emilia.custom_filter import callbackquery as inline
 from Emilia.custom_filter import command, listen
 from Emilia.database import federations as db
 from Emilia.locales import tr
+from Emilia.services.federation_import import _read_import
+from Emilia.services.telegram_jobs import enqueue
 from Emilia.utils.admins import get_user_reason as get_user
 from Emilia.utils.chat_context import effective_chat, effective_chat_id
 from Emilia.utils.chat_status import (
@@ -31,49 +31,13 @@ from Emilia.utils.client_context import bot_id
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.confirmation import read_confirmation, send_confirmation
 from Emilia.utils.decorators import anonadmin_checker, log_to_channel
+from Emilia.utils.json_codec import encode_json
 from Emilia.utils.message_actor import actor_id, actor_user
-from Emilia.utils.tg_safe import flood_safe
+from Emilia.utils.toggle import parse_toggle
 
 # im_bannable
 ADMINS = list(Config.DEV_USERS) + [Config.BOT_ID, Config.OWNER_ID]
 MAX_IMPORT_BYTES = 5 * 1024**2
-MAX_IMPORT_ROWS = 10_000
-
-
-def _read_import(content, mode):
-    if mode == "csv":
-        rows = csv.DictReader(StringIO(content.decode("utf-8-sig")), strict=True)
-        fields = ("User ID", "Name", "Reason")
-        headers = rows.fieldnames or []
-        if not set(fields).issubset(headers) or len(headers) != len(set(headers)):
-            raise ValueError("Federation import has invalid CSV headers")
-    elif mode == "json":
-        rows = (orjson.loads(line) for line in content.splitlines() if line.strip())
-        fields = ("user_id", "name", "reason")
-    else:
-        raise ValueError("Unsupported federation import format")
-    result = []
-    for row in rows:
-        if len(result) >= MAX_IMPORT_ROWS:
-            raise ValueError("Federation import contains too many rows")
-        if not isinstance(row, dict):
-            raise ValueError("Federation import rows must be objects")
-        if None in row:
-            raise ValueError("Federation import row has extra CSV values")
-        try:
-            user_id, name, reason = (row[field] for field in fields)
-        except KeyError as exc:
-            raise ValueError("Federation import is missing a field") from exc
-        if isinstance(user_id, str):
-            if not user_id.isascii() or not user_id.isdecimal() or len(user_id) > 19:
-                raise ValueError("Invalid federation user ID")
-            user_id = int(user_id)
-        if isinstance(user_id, bool) or not isinstance(user_id, int) or not 0 < user_id < 2**63:
-            raise ValueError("Invalid federation user ID")
-        if not isinstance(name, str) or not isinstance(reason, str):
-            raise ValueError("Federation names and reasons must be strings")
-        result.append({"user_id": user_id, "name": name, "reason": reason})
-    return result
 
 
 async def _fed_confirmation(client, query, action, *, role=None):
@@ -655,33 +619,39 @@ async def ft_cancel(client, query):
     )
 
 
+async def _toggle_fed_setting(message, read, write, status, confirm, *, user_setting=False):
+    parts = message.text.split(None, 1)
+    user_id = actor_user(message).id
+    federation = await db.get_user_owner_fed_full(user_id)
+    if not federation:
+        return await message.reply_text(tr("federations.aren_t_creator_any_await_feds_act"))
+    fed_id, name = federation[0], federation[1]
+    setting_id = user_id if user_setting else fed_id
+    if len(parts) == 1:
+        return await message.reply_text(tr(status[bool(await read(setting_id))]).format(name))
+    enabled = parse_toggle(parts[1])
+    if enabled is None:
+        return await message.reply_text(tr("errors.invalid_toggle"))
+    await write(setting_id, enabled)
+    return await message.reply_text(tr(confirm[enabled], fname=name))
+
+
 @command("fednotif", chat_scope="private")
 async def fed_notif(client, message):
-    parts = message.text.split(None, 1)
-    args = parts[1] if len(parts) > 1 else ""
-    fedowner = await db.get_user_owner_fed_full(actor_user(message).id)
-    if not fedowner:
-        return await message.reply_text(tr("federations.aren_t_creator_any_await_feds_act"))
-    fname = fedowner[1]
-    if not args:
-        mode = await db.user_feds_report(actor_user(message).id)
-        if mode:
-            f_txt = tr("federations.fed_currently_sending_notifications_s_creator_when_fed")
-        else:
-            f_txt = tr("federations.fed_currently_not_sending_notifications_s_creator_when")
-        await message.reply_text(f_txt.format(fname))
-    elif args in ["on", "yes"]:
-        await message.reply_text(
-            tr("federations.fed_silence_setting_has_updated_true", fname=fname)
-        )
-        await db.set_feds_setting(actor_user(message).id, True)
-    elif args in ["off", "no"]:
-        await message.reply_text(
-            tr("federations.fed_silence_setting_has_updated_false", fname=fname)
-        )
-        await db.set_feds_setting(actor_user(message).id, False)
-    else:
-        await message.reply_text(tr("errors.invalid_toggle"))
+    await _toggle_fed_setting(
+        message,
+        db.user_feds_report,
+        db.set_feds_setting,
+        (
+            "federations.fed_currently_not_sending_notifications_s_creator_when",
+            "federations.fed_currently_sending_notifications_s_creator_when_fed",
+        ),
+        (
+            "federations.fed_silence_setting_has_updated_false",
+            "federations.fed_silence_setting_has_updated_true",
+        ),
+        user_setting=True,
+    )
 
 
 new_fban = tr("federations.new_fedban_fed_fedadmin_user_user_id")
@@ -691,30 +661,19 @@ un_fban = tr("federations.new_un_fedban_fed_fedadmin_user_user_id")
 
 @command("fedreason", chat_scope="private")
 async def fed_reason(client, message):
-    parts = message.text.split(None, 1)
-    args = parts[1] if len(parts) > 1 else ""
-    fedowner = await db.get_user_owner_fed_full(actor_user(message).id)
-    if not fedowner:
-        return await message.reply_text(tr("federations.aren_t_creator_any_await_feds_act"))
-    fname = fedowner[1]
-    fed_id = fedowner[0]
-    if not args:
-        mode = await db.get_fed_reason(fed_id)
-        if mode:
-            f_txt = tr("federations.fed_currently_requiring_reason_fedbans")
-        else:
-            f_txt = tr("federations.fed_currently_not_requiring_reason_fedbans")
-        await message.reply_text(f_txt.format(fname))
-    elif args in ["on", "yes"]:
-        await message.reply_text(tr("federations.fed_reason_setting_has_updated_true", fname=fname))
-        await db.set_fed_reason(fed_id, True)
-    elif args in ["off", "no"]:
-        await message.reply_text(
-            tr("federations.fed_reason_setting_has_updated_false", fname=fname)
-        )
-        await db.set_fed_reason(fed_id, False)
-    else:
-        await message.reply_text(tr("errors.invalid_toggle"))
+    await _toggle_fed_setting(
+        message,
+        db.get_fed_reason,
+        db.set_fed_reason,
+        (
+            "federations.fed_currently_not_requiring_reason_fedbans",
+            "federations.fed_currently_requiring_reason_fedbans",
+        ),
+        (
+            "federations.fed_reason_setting_has_updated_false",
+            "federations.fed_reason_setting_has_updated_true",
+        ),
+    )
 
 
 @command("fban")
@@ -811,14 +770,6 @@ async def fban(client, message, sender_id: int = None, anon: bool = False):
                     ),
                     parse_mode=ParseMode.HTML,
                 )
-        await db.fban_user(
-            fed_id,
-            user.id,
-            user.first_name,
-            user.last_name,
-            reason,
-            datetime.now(UTC),
-        )
         p_reason = ""
         if fbanreason:
             p_reason = tr("federations.previous_reason", fbanreason=html.escape(str(fbanreason)))
@@ -833,14 +784,6 @@ async def fban(client, message, sender_id: int = None, anon: bool = False):
             html.escape(reason),
         )
     else:
-        await db.fban_user(
-            fed_id,
-            user.id,
-            user.first_name,
-            user.last_name,
-            reason,
-            datetime.now(UTC),
-        )
         fban_global_text = new_fban.format(
             html.escape(fname),
             sender_id,
@@ -852,6 +795,23 @@ async def fban(client, message, sender_id: int = None, anon: bool = False):
         )
         if reason:
             fban_global_text = fban_global_text + f"<b>Reason:</b> {html.escape(reason)}"
+    stamp = datetime.now(UTC)
+    stamp = stamp.replace(microsecond=stamp.microsecond // 1000 * 1000)
+    queued = await enqueue(
+        client,
+        "federation_ban",
+        message,
+        federation=fed_id,
+        user_id=user.id,
+        ban_at=stamp,
+        first_name=user.first_name,
+        last_name=user.last_name,
+        reason=reason,
+        origin=message.chat.id,
+    )
+    stamp = queued["ban_at"]
+    if not await db.fban_user(fed_id, user.id, user.first_name, user.last_name, reason, stamp):
+        return await message.reply_text(tr("federations.not_found"))
     await message.answer(fban_global_text, parse_mode=ParseMode.HTML)
     getfednotif = await db.user_feds_report(int(owner_id))
     if getfednotif and message.chat.id != int(owner_id):
@@ -859,71 +819,6 @@ async def fban(client, message, sender_id: int = None, anon: bool = False):
     log_c = await db.get_fed_log(fed_id)
     if log_c and message.chat.id != int(log_c):
         await client.send_message(int(log_c), fban_global_text, parse_mode=ParseMode.HTML)
-    fed_chats = list(await db.get_all_fed_chats(fed_id))
-    if len(fed_chats) != 0:
-        total = len(fed_chats)
-        status = None
-        last_edit = 0.0
-        if total > 10:
-            try:
-                status = await message.answer(
-                    tr("federations.propagating_ban_across_chats", total=total),
-                )
-            except (RPCError, OSError):
-                status = None
-        for idx, c in enumerate(fed_chats, start=1):
-            try:
-                await flood_safe(
-                    lambda c=c: client.ban_chat_member(int(c), user.id, revoke_messages=True)
-                )
-            except (RPCError, OSError) as exc:
-                LOGGER.warning(f"fban propagation failed for chat {c}: {exc}")
-            # pace to stay under Telegram's global ceiling
-            await asyncio.sleep(0.1)
-            # Progress edit at most once per 2s (edit throttling).
-            if status and idx % 10 == 0 and (asyncio.get_event_loop().time() - last_edit) > 2:
-                last_edit = asyncio.get_event_loop().time()
-                try:
-                    await status.delete()
-                except (RPCError, OSError):
-                    pass
-                try:
-                    status = await message.answer(
-                        tr("federations.propagating_ban_chats", idx=idx, total=total),
-                    )
-                except (RPCError, OSError):
-                    pass
-        if status:
-            try:
-                await status.delete()
-            except (RPCError, OSError):
-                pass
-            try:
-                status = await message.answer(
-                    tr("federations.ban_propagated_chats", total=total),
-                )
-            except (RPCError, OSError):
-                pass
-    subs = list(await db.get_fed_subs(fed_id))
-    if len(subs) != 0:
-        for fed in subs:
-            await db.fban_user(
-                fed,
-                user.id,
-                user.first_name,
-                user.last_name,
-                reason,
-                datetime.now(UTC),
-            )
-            all_fedschat = await db.get_all_fed_chats(fed)
-            for c in all_fedschat:
-                try:
-                    await flood_safe(
-                        lambda c=c: client.ban_chat_member(int(c), user.id, revoke_messages=True)
-                    )
-                except (RPCError, OSError) as exc:
-                    LOGGER.warning(f"fban propagation (sub-fed {fed}) failed for chat {c}: {exc}")
-                await asyncio.sleep(0.1)
 
 
 @command("unfban")
@@ -1417,7 +1312,7 @@ async def fed_export___(client, e, sender_id: int = None, anon: bool = False):
                     "reason": fb[2],
                     "time": str(fb[3]),
                 }
-                fban_list += orjson.dumps(json_p).decode("utf-8") + "\n"
+                fban_list += encode_json(json_p) + "\n"
             await asyncio.to_thread(Path(export_path).write_text, fban_list, encoding="utf-8")
             await e.reply_document(
                 export_path, caption=tr("federations.fbanned_users", fname=fname)
@@ -1575,31 +1470,28 @@ async def qf(client, message):
 
 @listen()
 async def fban_welcome(client, message):
-    if not actor_user(message) or not (message.text or message.caption):
+    actor = actor_user(message)
+    if not actor or not (message.text or message.caption) or message.chat.type == ChatType.PRIVATE:
         return
-    if message.chat.type == ChatType.PRIVATE:
+    chat_id = message.chat.id
+    fed_id = await db.get_chat_fed(chat_id)
+    if not fed_id:
+        return
+    banned, reason, _ = await db.get_fban_user(fed_id, actor.id)
+    if not banned or not reason:
         return
     if not await bot_has_permission(message, privileges="can_restrict_members", silent=True):
         return
-    fed_id = await db.get_chat_fed(message.chat.id)
-    if not fed_id:
-        return
-    fban, fbanreason, fbantime = await db.get_fban_user(fed_id, actor_user(message).id)
-    quiet = await db.feds.find_one({"chat_id": message.chat.id})
-    if fban and fbanreason:
-        try:
-            await client.ban_chat_member(message.chat.id, int(actor_user(message).id))
-            if not quiet or quiet.get("quiet") is False:
-                return await message.answer(
-                    tr(
-                        "federations.user_has_fbanned_current_federation_due_following_reason",
-                        user_name=actor_user(message).first_name,
-                        fbanreason=fbanreason,
-                    ),
-                )
-            else:
-                return
-        except (RPCError, OSError) as exc:
-            LOGGER.warning(f"fban_welcome ban_chat_member failed in {message.chat.id}: {exc}")
-    else:
-        return
+    quiet = await db.feds.find_one({"chat_id": chat_id}, {"quiet": 1})
+    try:
+        await client.ban_chat_member(chat_id, int(actor.id))
+        if not quiet or quiet.get("quiet") is False:
+            return await message.answer(
+                tr(
+                    "federations.user_has_fbanned_current_federation_due_following_reason",
+                    user_name=actor.first_name,
+                    fbanreason=reason,
+                ),
+            )
+    except (RPCError, OSError) as exc:
+        LOGGER.warning(f"fban_welcome ban_chat_member failed in {chat_id}: {exc}")

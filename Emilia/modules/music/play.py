@@ -5,7 +5,6 @@ import os
 import random
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 
 from ntgcalls import BaseRTCException, ConnectionNotFound
 from pyrogram import Client, filters
@@ -16,12 +15,8 @@ from pyrogram.errors import (
     FloodWait,
     GroupcallForbidden,
     GroupCallInvalid,
-    InviteRequestSent,
     PeerIdInvalid,
     RPCError,
-    UserAlreadyParticipant,
-    UserBannedInChannel,
-    UserChannelsTooMuch,
     UserNotParticipant,
 )
 from pyrogram.types import (
@@ -48,7 +43,7 @@ from pytgcalls.types import (
 )
 from redis.exceptions import RedisError
 
-from Emilia.application import pgram, redis_client
+from Emilia.application import pgram
 from Emilia.config import Config
 from Emilia.custom_filter import callbackquery, command
 from Emilia.database.chats_settings import (
@@ -58,7 +53,7 @@ from Emilia.database.chats_settings import (
     playmenu_db,
 )
 from Emilia.locales import tr
-from Emilia.modules.music.core.call import assistant, emilia_call
+from Emilia.modules.music.core.call import music_runtime
 from Emilia.modules.music.core.youtube import (
     ensure_local_file,
     fetch_and_download,
@@ -95,6 +90,13 @@ from Emilia.modules.music.utils.store import (
     set_shuffle_mode,
     update_queue_track,
 )
+from Emilia.services.assistant_membership import (
+    _assistant_me,
+    _ensure_assistant_in_chat,
+)
+from Emilia.services.assistant_membership import (
+    forget_assistant_membership as forget_assistant_membership,
+)
 from Emilia.utils.chat_status import is_user_admin
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.command_policy import check_chat_scope
@@ -109,37 +111,7 @@ LOGGER = logging.getLogger(__name__)
 
 THUMB = ""
 
-# Membership lasts until someone kicks the assistant, which arrives as a chat
-# update we listen for...the TTL is just a backstop for kicks we never saw.
-_ASSISTANT_TTL = 3600
-_ASSISTANT_FLOOD_KEY = f"{Config.CACHE_NAMESPACE}:music:{Config.BOT_ID}:assistant_link_flood"
-_join_locks: dict[int, asyncio.Lock] = {}
 _stream_end_state: dict[int, tuple[set, set]] = {}
-
-_NEEDS_INVITE_RIGHTS = tr("music.need_admin_here_invite_users_via_link_permission")
-_ASSISTANT_BANNED = tr("music.music_assistant_banned_from_group_unban_try_again")
-_ACTIVE_STATUSES = {
-    ChatMemberStatus.OWNER,
-    ChatMemberStatus.ADMINISTRATOR,
-    ChatMemberStatus.MEMBER,
-    ChatMemberStatus.RESTRICTED,
-}
-
-
-def _assistant_key(chat_id) -> str:
-    return f"{Config.CACHE_NAMESPACE}:music:{Config.BOT_ID}:assistant_in:{chat_id}"
-
-
-async def forget_assistant_membership(chat_id) -> None:
-    await redis_client.delete(_assistant_key(chat_id))
-
-
-async def _assistant_me():
-    me = getattr(assistant, "me", None)
-    if not me:
-        me = await assistant.get_me()
-        assistant.me = me
-    return me
 
 
 async def _check_access(user_id, message, chat_id):
@@ -184,140 +156,9 @@ async def _check_command_access(message, chat_id):
     return await _check_access(actor_id, message, chat_id)
 
 
-async def _ensure_assistant_in_chat(chat_id: int) -> tuple[bool, str | None]:
-    if await redis_client.get(_assistant_key(chat_id)):
-        return True, None
-
-    lock = _join_locks.setdefault(chat_id, asyncio.Lock())
-    async with lock:
-        if await redis_client.get(_assistant_key(chat_id)):
-            return True, None
-        ok, err = await _join_assistant(chat_id)
-        if ok:
-            await redis_client.setex(_assistant_key(chat_id), _ASSISTANT_TTL, "1")
-        return ok, err
-
-
-async def _join_assistant(chat_id: int) -> tuple[bool, str | None]:
-    me = await _assistant_me()
-    assistant_id = me.id
-    username = getattr(me, "username", None)
-    assistant_mention = f"@{username}" if username else (me.first_name or "assistant")
-
-    # 1. Check if already an active member in the group
-    try:
-        member = await pgram.get_chat_member(chat_id, assistant_id)
-        if member.status in _ACTIVE_STATUSES:
-            return True, None
-        if member.status == ChatMemberStatus.BANNED:
-            try:
-                await pgram.unban_chat_member(chat_id, assistant_id)
-            except RPCError:
-                return False, _ASSISTANT_BANNED.format(username=me.username or me.first_name)
-    except UserNotParticipant:
-        pass
-    except FloodWait as e:
-        await report_error(
-            "music.assistant_get_member.flood_wait", e, chat_id=chat_id, wait_seconds=e.value
-        )
-    except RPCError:
-        pass
-
-    # 2. Try direct add (bot adds assistant)
-    try:
-        await pgram.add_chat_members(chat_id, assistant_id)
-        return True, None
-    except UserAlreadyParticipant:
-        return True, None
-    except UserBannedInChannel:
-        try:
-            await pgram.unban_chat_member(chat_id, assistant_id)
-            await pgram.add_chat_members(chat_id, assistant_id)
-            return True, None
-        except UserAlreadyParticipant:
-            return True, None
-        except RPCError:
-            return False, _ASSISTANT_BANNED.format(username=me.username or me.first_name)
-    except FloodWait as e:
-        await report_error(
-            "music.assistant_add.flood_wait", e, chat_id=chat_id, wait_seconds=e.value
-        )
-    except RPCError as e:
-        LOGGER.debug("[Music] Direct add failed for %s: %s", chat_id, e)
-
-    # 3. Join via public username or invite link
-    if await redis_client.get(_ASSISTANT_FLOOD_KEY):
-        return False, (
-            tr(
-                "music.couldn_t_add_music_assistant_group_please_add",
-                assistant_mention=assistant_mention,
-            )
-        )
-
-    try:
-        chat = await pgram.get_chat(chat_id)
-        chat_username = getattr(chat, "username", None)
-        if chat_username:
-            try:
-                await assistant.join_chat(chat_username)
-                return True, None
-            except UserAlreadyParticipant:
-                return True, None
-            except UserBannedInChannel:
-                return False, _ASSISTANT_BANNED.format(username=me.username or me.first_name)
-            except RPCError as e:
-                LOGGER.debug("[Music] Join by chat username failed for %s: %s", chat_id, e)
-
-        # Private chat or username join failed: create single-use invite link
-        link = (
-            await pgram.create_chat_invite_link(
-                chat_id,
-                name=tr("music.music_assistant"),
-                member_limit=1,
-                expire_date=datetime.now(UTC) + timedelta(minutes=15),
-            )
-        ).invite_link
-
-        await assistant.join_chat(link)
-        return True, None
-    except UserAlreadyParticipant:
-        return True, None
-    except InviteRequestSent:
-        return False, tr("music.admin_must_approve_assistant_s_join_request_then")
-    except ChatAdminRequired:
-        return False, _NEEDS_INVITE_RIGHTS
-    except UserBannedInChannel:
-        return False, _ASSISTANT_BANNED.format(username=me.username or me.first_name)
-    except FloodWait as e:
-        await redis_client.setex(_ASSISTANT_FLOOD_KEY, max(1, e.value), "1")
-        await report_error(
-            "music.assistant_link.flood_wait", e, chat_id=chat_id, wait_seconds=e.value
-        )
-        return False, (
-            tr(
-                "music.couldn_t_add_music_assistant_group_please_add",
-                assistant_mention=assistant_mention,
-            )
-        )
-    except UserChannelsTooMuch:
-        return False, tr(
-            "music.music_assistant_has_joined_too_many_chats_please",
-            assistant_mention=assistant_mention,
-        )
-    except RPCError as e:
-        LOGGER.warning("[Music] Assistant join via invite link failed for %s: %s", chat_id, e)
-
-    return False, (
-        tr(
-            "music.could_not_add_music_assistant_add_directly_make",
-            assistant_mention=assistant_mention,
-        )
-    )
-
-
 async def _is_in_call(chat_id):
     try:
-        participants = await emilia_call.get_participants(chat_id)
+        participants = await music_runtime.voice().get_participants(chat_id)
         return bool(participants)
     except (
         RPCError,
@@ -353,8 +194,12 @@ def _build_playback_markup(track_info: dict, chat_id: int = None):
     loop_mode = track_info.get("loop_mode", "off")
     shuffle = track_info.get("shuffle", False)
 
-    loop_emoji = {"off": "🔁", "one": "🔂", "all": "🔁"}.get(loop_mode, "🔁")
-    shuffle_text = "🔀 Shuffle" if not shuffle else tr("music.shuffle_build_playback_markup")
+    loop_label = {
+        "off": "music.repeat_off",
+        "one": "music.repeat_track",
+        "all": "music.repeat_queue",
+    }.get(loop_mode, "music.repeat_off")
+    shuffle_text = tr("music.shuffle_build_playback_markup" if shuffle else "music.shuffle_off")
 
     rows = [
         [
@@ -366,18 +211,15 @@ def _build_playback_markup(track_info: dict, chat_id: int = None):
             InlineKeyboardButton(
                 tr("music.resume"),
                 callback_data="music_resume",
-                style=ButtonStyle.PRIMARY,
             ),
+            InlineKeyboardButton(tr("music.skip"), callback_data="music_skip"),
         ],
         [
             InlineKeyboardButton(
-                tr("music.loop_build_playback_markup", loop_emoji=loop_emoji),
+                tr(loop_label),
                 callback_data=f"music_loop:{loop_mode}",
-                style=ButtonStyle.PRIMARY,
             ),
-            InlineKeyboardButton(
-                shuffle_text, callback_data="music_shuffle", style=ButtonStyle.PRIMARY
-            ),
+            InlineKeyboardButton(shuffle_text, callback_data="music_shuffle"),
             InlineKeyboardButton(
                 tr("music.stop"), callback_data="music_stop", style=ButtonStyle.DANGER
             ),
@@ -398,60 +240,43 @@ def _build_playback_markup(track_info: dict, chat_id: int = None):
     return InlineKeyboardMarkup(rows)
 
 
-def _build_menu_markup(idx: int, total: int):
-    return InlineKeyboardMarkup(
+def _build_menu_markup(total: int):
+    rows = [
         [
-            [
-                InlineKeyboardButton(
-                    tr("music.play"),
-                    callback_data="music_choose",
-                    style=ButtonStyle.PRIMARY,
-                ),
-                InlineKeyboardButton(
-                    tr("music.queue"),
-                    callback_data="music_queue_add",
-                    style=ButtonStyle.SUCCESS,
-                ),
-                InlineKeyboardButton(
-                    tr("buttons.cancel"),
-                    callback_data="music_cancel",
-                    style=ButtonStyle.DANGER,
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    tr("music.prev"),
-                    callback_data="music_prev",
-                    style=ButtonStyle.DEFAULT,
-                ),
-                InlineKeyboardButton(
-                    tr("music.build_menu_markup_idx_total", idx=idx + 1, total=total),
-                    callback_data="music_ignore",
-                    style=ButtonStyle.DEFAULT,
-                ),
-                InlineKeyboardButton(
-                    tr("music.next"),
-                    callback_data="music_next",
-                    style=ButtonStyle.DEFAULT,
-                ),
-            ],
+            InlineKeyboardButton(
+                tr("music.play"), callback_data="music_choose", style=ButtonStyle.PRIMARY
+            ),
+            InlineKeyboardButton(tr("music.queue"), callback_data="music_queue_add"),
+            InlineKeyboardButton(tr("buttons.cancel"), callback_data="music_cancel"),
         ]
-    )
+    ]
+    if total > 1:
+        rows.append(
+            [
+                InlineKeyboardButton(tr("music.prev"), callback_data="music_prev"),
+                InlineKeyboardButton(tr("music.next"), callback_data="music_next"),
+            ]
+        )
+    return InlineKeyboardMarkup(rows)
 
 
 def _build_caption(track_info, mention, prefix=tr("music.events.playing_now")):
     loop_mode = track_info.get("loop_mode", "off")
     shuffle = track_info.get("shuffle", False)
     extra = ""
-    if loop_mode != "off":
-        extra += f"\n`•` **Loop:** `{loop_mode}`"
+    if loop_mode in ("one", "all"):
+        extra += "\n" + tr("music.repeat_track" if loop_mode == "one" else "music.repeat_queue")
     if shuffle:
         extra += tr("music.shuffle_build_caption")
 
     title = track_info["title"]
     url = track_info.get("webpage_url")
     track_display = f"[{title}]({url})" if url else title
-    user_label = tr("music.autoplay_youtube_mix") if mention == "Autoplay" else mention
+    user_label = ""
+    if mention == "Autoplay":
+        user_label = " · " + tr("music.autoplay_youtube_mix")
+    elif mention:
+        user_label = " · " + tr("music.requested_by", user=mention)
 
     return tr(
         "music.track_duration_user",
@@ -516,14 +341,14 @@ async def _safe_play(chat_id, stream):
     config = GroupCallConfig(auto_start=True)
     _clear_stream_end_state(chat_id)
     try:
-        await emilia_call.play(chat_id, stream, config=config)
+        await music_runtime.voice().play(chat_id, stream, config=config)
     except (ConnectionNotFound, NotInCallError):
         LOGGER.info("[Music] Re-joining voice call for chat %s before playing", chat_id)
         try:
-            await emilia_call.leave_call(chat_id)
+            await music_runtime.voice().leave_call(chat_id)
         except NotInCallError:
             pass
-        await emilia_call.play(chat_id, stream, config=config)
+        await music_runtime.voice().play(chat_id, stream, config=config)
     except (ChannelPrivate, UserNotParticipant):
         LOGGER.info(
             "[Music] Assistant not joined in %s during play; re-joining and retrying", chat_id
@@ -532,7 +357,7 @@ async def _safe_play(chat_id, stream):
         ok, _ = await _ensure_assistant_in_chat(chat_id)
         if not ok:
             raise
-        await emilia_call.play(chat_id, stream, config=config)
+        await music_runtime.voice().play(chat_id, stream, config=config)
     expected = set()
     if stream.microphone is not None:
         expected.add(StreamEnded.Type.AUDIO)
@@ -657,7 +482,6 @@ async def _start_playback(
                 await menu_message.delete()
             await target.reply_text(
                 text=tr("music.this_track_is_already_in_the_queue"),
-                reply_markup=_build_playback_markup(track_info, chat_id),
             )
             return
 
@@ -671,23 +495,12 @@ async def _start_playback(
                 await menu_message.delete()
             except RPCError:
                 pass
-        photo = track_info.get("thumbnail", THUMB)
         cap = _build_caption(track_info, mention, tr("music.added_queue_start_playback", pos=pos))
         markup = _build_playback_markup(track_info, chat_id)
         if reply_message is not None:
-            try:
-                sent = await reply_message.reply_photo(
-                    photo=photo, caption=cap, reply_markup=markup
-                )
-            except RPCError:
-                sent = await reply_message.reply_text(text=cap, reply_markup=markup)
+            sent = await reply_message.reply_text(text=cap, reply_markup=markup)
         else:
-            try:
-                sent = await pgram.send_photo(
-                    chat_id, photo=photo, caption=cap, reply_markup=markup
-                )
-            except RPCError:
-                sent = await pgram.send_message(chat_id, text=cap, reply_markup=markup)
+            sent = await pgram.send_message(chat_id, text=cap, reply_markup=markup)
         await set_playback_message_id(chat_id, sent.id)
         spawn(prefetch_next(chat_id), name=f"prefetch_next:{chat_id}")
         return
@@ -698,7 +511,6 @@ async def _start_playback(
         track_info["requester_mention"] = mention
     cap = _build_caption(track_info, mention)
     markup = _build_playback_markup(track_info, chat_id)
-    thumb = track_info.get("thumbnail", THUMB)
 
     await _delete_old_playback_message(chat_id)
     if menu_message:
@@ -707,15 +519,9 @@ async def _start_playback(
         except RPCError:
             pass
     if reply_message is not None:
-        try:
-            sent = await reply_message.reply_photo(photo=thumb, caption=cap, reply_markup=markup)
-        except RPCError:
-            sent = await reply_message.reply_text(text=cap, reply_markup=markup)
+        sent = await reply_message.reply_text(text=cap, reply_markup=markup)
     else:
-        try:
-            sent = await pgram.send_photo(chat_id, photo=thumb, caption=cap, reply_markup=markup)
-        except RPCError:
-            sent = await pgram.send_message(chat_id, text=cap, reply_markup=markup)
+        sent = await pgram.send_message(chat_id, text=cap, reply_markup=markup)
 
     ok, err = await _ensure_assistant_in_chat(chat_id)
     if not ok:
@@ -738,26 +544,26 @@ async def _start_playback(
         await _edit_sent(sent, tr("music.couldn_t_start_stream_right_now_please_try"))
         return
     except NoActiveGroupCall:
-        await sent.edit_caption(tr("music.i_couldn_t_find_or_start_the"))
+        await _edit_sent(sent, tr("music.i_couldn_t_find_or_start_the"))
         return
     except (ConnectionNotFound, GroupCallInvalid, GroupcallForbidden):
-        await sent.edit_caption(tr("music.voice_chat_is_unavailable_start_it_manually"))
+        await _edit_sent(sent, tr("music.voice_chat_is_unavailable_start_it_manually"))
         return
     except ChatAdminRequired:
-        await sent.edit_caption(tr("music.i_couldn_t_start_or_join_the"))
+        await _edit_sent(sent, tr("music.i_couldn_t_start_or_join_the"))
         return
     except PeerIdInvalid:
-        await sent.edit_caption(tr("music.unable_to_resolve_this_chat_try_sending"))
+        await _edit_sent(sent, tr("music.unable_to_resolve_this_chat_try_sending"))
         return
     except CallBusy:
-        await sent.edit_caption(tr("music.the_voice_chat_is_currently_busy_or"))
+        await _edit_sent(sent, tr("music.the_voice_chat_is_currently_busy_or"))
         return
     except ClientNotStarted:
-        await sent.edit_caption(tr("music.the_assistant_client_is_offline_please_report"))
+        await _edit_sent(sent, tr("music.the_assistant_client_is_offline_please_report"))
         return
     except Exception as e:
         await report_error("music.play", e, chat_id=chat_id, track=track_info.get("title"))
-        await sent.edit_caption(tr("music.i_couldn_t_start_the_stream_the"))
+        await _edit_sent(sent, tr("music.i_couldn_t_start_the_stream_the"))
         return
 
     await set_paused(chat_id, False)
@@ -768,7 +574,11 @@ async def _start_playback(
 
 async def _show_menu(message: Message, query: str, is_video: bool):
     msg = await message.reply_text(tr("music.searching"))
-    candidates = await search_youtube(query, limit=8)
+    try:
+        candidates = await search_youtube(query, limit=8)
+    except UserFacingError as error:
+        await report_error("music.search", error, chat_id=message.chat.id)
+        return await msg.edit_text(str(error))
     if not candidates:
         return await msg.edit_text(tr("findanime.no_results_found"))
     # The anonymous-admin confirmation supplies the real menu owner.
@@ -779,12 +589,12 @@ async def _show_menu(message: Message, query: str, is_video: bool):
         sent = await message.reply_photo(
             photo=cand.get("thumbnail") or THUMB,
             caption=_menu_text(cand, 0, len(candidates)),
-            reply_markup=_build_menu_markup(0, len(candidates)),
+            reply_markup=_build_menu_markup(len(candidates)),
         )
-    except RPCError:
+    except (RPCError, OSError):
         sent = await message.reply_text(
             _menu_text(cand, 0, len(candidates)),
-            reply_markup=_build_menu_markup(0, len(candidates)),
+            reply_markup=_build_menu_markup(len(candidates)),
         )
     await set_menu(
         message.chat.id,
@@ -823,13 +633,13 @@ async def _navigate(query, delta):
             InputMediaPhoto(
                 cand.get("thumbnail") or THUMB, caption=_menu_text(cand, i, len(cands))
             ),
-            reply_markup=_build_menu_markup(i, len(cands)),
+            reply_markup=_build_menu_markup(len(cands)),
         )
     except RPCError:
         try:
             await query.message.edit_caption(
                 _menu_text(cand, i, len(cands)),
-                reply_markup=_build_menu_markup(i, len(cands)),
+                reply_markup=_build_menu_markup(len(cands)),
             )
         except RPCError:
             pass
@@ -979,15 +789,20 @@ async def menu_queue_add_cb(client, query):
     await query.answer(tr("music.added_queue", title=cand["title"]), show_alert=False)
 
 
-async def _do_pause(chat_id):
-    now = await get_now_playing(chat_id)
-    if not now:
+async def _set_playback_paused(chat_id, *, paused):
+    if not await get_now_playing(chat_id):
         return False, tr("music.nothing_playing")
-    if await get_paused(chat_id):
-        return False, tr("music.playback_already_paused")
+    if bool(await get_paused(chat_id)) == paused:
+        return False, tr(
+            "music.playback_already_paused"
+            if paused
+            else "music.playback_already_active_not_paused"
+        )
+    voice = music_runtime.voice()
+    operation = voice.pause if paused else voice.resume
     try:
-        await emilia_call.pause(chat_id)
-        await set_paused(chat_id, True)
+        await operation(chat_id)
+        await set_paused(chat_id, paused)
         return True, None
     except (
         RPCError,
@@ -997,32 +812,21 @@ async def _do_pause(chat_id):
         NotInCallError,
         ClientNotStarted,
         MTProtoClientNotConnected,
-    ) as e:
-        LOGGER.error("[Music] Failed to pause chat %s: %s", chat_id, e)
-        return False, tr("music.could_not_pause_playback")
+    ) as error:
+        LOGGER.error(
+            "[Music] Failed to %s chat %s: %s", "pause" if paused else "resume", chat_id, error
+        )
+        return False, tr(
+            "music.could_not_pause_playback" if paused else "music.could_not_resume_playback"
+        )
+
+
+async def _do_pause(chat_id):
+    return await _set_playback_paused(chat_id, paused=True)
 
 
 async def _do_resume(chat_id):
-    now = await get_now_playing(chat_id)
-    if not now:
-        return False, tr("music.nothing_playing")
-    if not await get_paused(chat_id):
-        return False, tr("music.playback_already_active_not_paused")
-    try:
-        await emilia_call.resume(chat_id)
-        await set_paused(chat_id, False)
-        return True, None
-    except (
-        RPCError,
-        RedisError,
-        OSError,
-        BaseRTCException,
-        NotInCallError,
-        ClientNotStarted,
-        MTProtoClientNotConnected,
-    ) as e:
-        LOGGER.error("[Music] Failed to resume chat %s: %s", chat_id, e)
-        return False, tr("music.could_not_resume_playback")
+    return await _set_playback_paused(chat_id, paused=False)
 
 
 async def _do_stop(chat_id):
@@ -1032,7 +836,7 @@ async def _do_stop(chat_id):
     if not now and not in_call and not q:
         return False, tr("music.nothing_stop")
     try:
-        await emilia_call.leave_call(chat_id)
+        await music_runtime.voice().leave_call(chat_id)
     except (
         RPCError,
         OSError,
@@ -1182,6 +986,17 @@ async def _handle_skip(chat_id):
     }, None
 
 
+async def _reply_with_track(message, track_message):
+    if track_message.get("photo") is not None:
+        try:
+            return await message.reply_photo(**track_message)
+        except (RPCError, OSError):
+            pass
+    return await message.reply_text(
+        track_message.get("caption", ""), reply_markup=track_message.get("reply_markup")
+    )
+
+
 @callbackquery(pattern=r"^music_skip$", access=_PLAYBACK_ACCESS)
 async def skip_cb(client, query):
     if await _check_if_clone(client, query):
@@ -1189,24 +1004,15 @@ async def skip_cb(client, query):
     chat_id = query.message.chat.id
     if not await claim_tap(chat_id, "music_skip", client=client):
         return await query.answer(tr("music.already_skipping"))
+    await query.answer(tr("music.skipping"))
     msg_dict, err = await _handle_skip(chat_id)
     if err:
-        await query.answer(err, show_alert=True)
+        await query.message.reply_text(err)
     elif msg_dict:
+        sent = await _reply_with_track(query.message, msg_dict)
         await _delete_old_playback_message(chat_id)
-        await query.message.delete()
-        if msg_dict.get("photo") is None:
-            sent = await query.message.reply_text(
-                msg_dict.get("caption", ""), reply_markup=msg_dict.get("reply_markup")
-            )
-        else:
-            try:
-                sent = await query.message.reply_photo(**msg_dict)
-            except RPCError:
-                sent = await query.message.reply_text(
-                    msg_dict.get("caption", ""), reply_markup=msg_dict.get("reply_markup")
-                )
-        await set_playback_message_id(chat_id, sent.id)
+        if msg_dict.get("reply_markup") is not None:
+            await set_playback_message_id(chat_id, sent.id)
 
 
 @callbackquery(pattern=r"^music_stop$", access=_PLAYBACK_ACCESS)
@@ -1219,9 +1025,12 @@ async def stop_cb(client, query):
     ok, err = await _do_stop(chat_id)
     if not ok:
         return await query.answer(err, show_alert=True)
-    await _delete_old_playback_message(chat_id)
-    await query.message.delete()
-    await query.message.reply_text(tr("music.playback_ended_and_queue_cleared"))
+    await query.answer()
+    await client.send_message(
+        chat_id,
+        tr("music.playback_ended_and_queue_cleared"),
+        message_thread_id=query.message.message_thread_id,
+    )
 
 
 @callbackquery(pattern=r"^music_loop:", access=_PLAYBACK_ACCESS)
@@ -1268,6 +1077,7 @@ async def play_command(client: Client, message: Message):
     if not text:
         return
 
+    music_runtime.require_ready()
     spawn(_ensure_assistant_in_chat(message.chat.id), name=f"assistant_join:{message.chat.id}")
 
     parts = text.split()
@@ -1425,17 +1235,19 @@ async def now_cmd(client: Client, message: Message):
     if not now:
         return await message.reply_text(tr("music.nothing_is_playing_right_now"))
     await _delete_old_playback_message(chat_id)
-    _, mention = message_actor(message)
+    mention = now.get("requester_mention")
+    caption = _build_caption(now, mention, tr("music.now_playing"))
+    markup = _build_playback_markup(now, chat_id)
     try:
         sent = await message.reply_photo(
             photo=now.get("thumbnail", THUMB),
-            caption=_build_caption(now, mention, tr("music.now_playing")),
-            reply_markup=_build_playback_markup(now, chat_id),
+            caption=caption,
+            reply_markup=markup,
         )
-    except RPCError:
+    except (RPCError, OSError):
         sent = await message.reply_text(
-            text=_build_caption(now, mention, tr("music.now_playing")),
-            reply_markup=_build_playback_markup(now, chat_id),
+            text=caption,
+            reply_markup=markup,
         )
     await set_playback_message_id(chat_id, sent.id)
 
@@ -1657,17 +1469,7 @@ async def skip_cmd_msg(client: Client, message: Message):
         await message.reply_text(err)
     elif msg_dict:
         await _delete_old_playback_message(message.chat.id)
-        if msg_dict.get("photo") is None:
-            sent = await message.reply_text(
-                msg_dict.get("caption", ""), reply_markup=msg_dict.get("reply_markup")
-            )
-        else:
-            try:
-                sent = await message.reply_photo(**msg_dict)
-            except RPCError:
-                sent = await message.reply_text(
-                    msg_dict.get("caption", ""), reply_markup=msg_dict.get("reply_markup")
-                )
+        sent = await _reply_with_track(message, msg_dict)
         await set_playback_message_id(message.chat.id, sent.id)
 
 

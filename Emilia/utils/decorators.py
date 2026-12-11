@@ -8,7 +8,6 @@ from pymongo.errors import PyMongoError
 from pyrogram import Client, enums, filters
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import RPCError
-from pyrogram.errors.exceptions.forbidden_403 import ChatWriteForbidden
 from pyrogram.handlers import CallbackQueryHandler
 from pyrogram.types import (
     CallbackQuery,
@@ -19,38 +18,19 @@ from pyrogram.types import (
 )
 from redis.exceptions import RedisError
 
-from Emilia.application import LOGGER, db
+from Emilia.application import LOGGER
 from Emilia.config import Config
 from Emilia.database.chats_settings import get_anon_setting_cached
+from Emilia.database.log_channels import get_log_channel_id
 from Emilia.locales import tr
-from Emilia.utils.cache import SimpleCache
 from Emilia.utils.chat_context import effective_chat, effective_chat_id
 from Emilia.utils.client_context import bot_id
+from Emilia.utils.errors import report_error
 from Emilia.utils.get_user import mention_html
 from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.message_actor import actor_id, actor_name, actor_user, is_anonymous_admin
 from Emilia.utils.message_links import message_reference
-
-# log channel stuff
-mongo_collection = db.logchannels
-
-_logch_cache = SimpleCache(default_ttl=300, namespace="logchannels")
-
-
-async def _get_log_channel_id(chat_id):
-    """Return the configured log channel id for chat_id, or None. Cached."""
-    key = f"logch:{chat_id}"
-    cached = await _logch_cache.get(key)
-    if cached is not None:
-        return None if cached == "none" else cached
-    chat_data = await mongo_collection.find_one({"chat_id": chat_id})
-    channel_id = chat_data["channel_id"] if chat_data and "channel_id" in chat_data else None
-    await _logch_cache.set(key, "none" if channel_id is None else channel_id)
-    return channel_id
-
-
-async def invalidate_log_channel_cache(chat_id):
-    await _logch_cache.delete(f"logch:{chat_id}")
+from Emilia.utils.write_guard import MUTED_CHAT_ERRORS
 
 
 def get_telegram_info(event):
@@ -90,22 +70,15 @@ def get_telegram_info(event):
 def log_to_channel(func):
     @wraps(func)
     async def wrapper(*args, **kwargs):
-        log_message = " "
+        result = await func(*args, **kwargs)
+        if not isinstance(result, tuple):
+            return result
         client = args[0]
         event = args[1] if args[1] is not None else args[0]
 
         chat_id, chat_title, admin_name, admin_id, message_id = get_telegram_info(event)
 
         if chat_id is None:
-            return await func(*args, **kwargs)
-
-        channel_id = await _get_log_channel_id(chat_id)
-        if channel_id is None:
-            return await func(*args, **kwargs)
-
-        result = await func(*args, **kwargs)
-
-        if not isinstance(result, tuple):
             return result
 
         if len(result) == 3:
@@ -116,9 +89,17 @@ def log_to_channel(func):
             LOGGER.error("log_to_channel: bad result tuple %r", result)
             return result
 
+        try:
+            channel_id = await get_log_channel_id(chat_id)
+        except (PyMongoError, RedisError, OSError) as error:
+            await report_error("activity_log.lookup", error, chat_id=chat_id, event=event_type)
+            return result
+        if channel_id is None:
+            return result
+
         datetime_fmt = "%H:%M - %d-%m-%Y"
 
-        log_message += f"<b>{html.escape(chat_title or 'Chat')}</b> <code>{chat_id}</code>\n#{html.escape(event_type or '')}\n"
+        log_message = f"<b>{html.escape(chat_title or 'Chat')}</b> <code>{chat_id}</code>\n#{html.escape(event_type or '')}\n"
 
         if admin_name and admin_id is not None:
             log_message += tr(
@@ -151,12 +132,22 @@ def log_to_channel(func):
         except AttributeError:
             pass
 
-        await client.send_message(
-            channel_id,
-            log_message,
-            parse_mode=enums.ParseMode.HTML,
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
+        try:
+            async with asyncio.timeout(5):
+                await client.send_message(
+                    channel_id,
+                    log_message,
+                    parse_mode=enums.ParseMode.HTML,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+        except (RPCError, OSError) as error:
+            await report_error(
+                "activity_log.delivery",
+                error,
+                chat_id=chat_id,
+                channel_id=channel_id,
+                event=event_type,
+            )
         return result
 
     return wrapper
@@ -256,8 +247,7 @@ def leavemute(func):
     async def capture(client, message, *args, **kwargs):
         try:
             return await func(client, message, *args, **kwargs)
-        except ChatWriteForbidden:
-            await client.leave_chat(message.chat.id)
+        except MUTED_CHAT_ERRORS:
             return
 
     return capture

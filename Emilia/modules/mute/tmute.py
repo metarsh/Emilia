@@ -1,9 +1,7 @@
 import html
-from datetime import datetime
 
 from pyrogram import Client
 from pyrogram.enums import ParseMode
-from pyrogram.errors import BadRequest
 from pyrogram.types import Chat, Message
 
 from Emilia.custom_filter import command
@@ -47,16 +45,15 @@ async def mute(client: Client, message: Message):
         await message.reply(tr("mute.yup_let_me_just_ban_myself_yay"))
         return
 
-    if not await can_restrict_member(message, target_user.id):
-        await message.reply(tr("mute.surely_i_don_t_plan_to_mute"))
-        return
-
     if not time_val:
         await reply_usage(message)
         return
 
     temp_mute = await time_converter(message, time_val)
-    if not temp_mute or not isinstance(temp_mute, datetime):
+    if temp_mute is None:
+        return
+    if not await can_restrict_member(message, target_user.id):
+        await message.reply(tr("mute.surely_i_don_t_plan_to_mute"))
         return
 
     actor_html = mention_html(actor_id(message), actor_name(message), client=client)
@@ -72,15 +69,9 @@ async def mute(client: Client, message: Message):
     if reason:
         msg += tr("bans.execute_operation_reason", reason=html.escape(reason))
 
-    until_ts = int(temp_mute.timestamp()) if hasattr(temp_mute, "timestamp") else int(temp_mute)
-
-    try:
-        await restrict_member(
-            effective_chat_id(message), target_user.id, until_date=until_ts, client=client
-        )
-        await message.reply_text(msg, parse_mode=ParseMode.HTML)
-    except BadRequest:
-        await message.reply(tr("tmute.give_me_ban_user_rights_to_perform"))
-        return
+    await restrict_member(
+        effective_chat_id(message), target_user.id, until_date=temp_mute, client=client
+    )
+    await message.reply_text(msg, parse_mode=ParseMode.HTML)
 
     return "TEMP_MUTE", target_user.id, target_first_name

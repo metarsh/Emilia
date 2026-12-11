@@ -1,5 +1,5 @@
 from Emilia.custom_filter import command
-from Emilia.database.blocklists import getblocklistmode, setblocklistreason_db
+from Emilia.database.blocklists import get_default_blocklist_reason, setblocklistreason_db
 from Emilia.locales import tr
 from Emilia.utils.chat_context import effective_chat_id
 from Emilia.utils.chat_status import user_has_permission
@@ -14,8 +14,6 @@ async def setblocklistreason(client, message):
     if not await user_has_permission(message, chat_id=chat_id, privileges="can_change_info"):
         return
 
-    blocklist_mode, blocklist_time, blocklist_default_reason = await getblocklistmode(chat_id)
-
     parts = message.text.markdown.split(None, 1)
     if len(parts) >= 2:
         set_reason = parts[1]
@@ -27,6 +25,7 @@ async def setblocklistreason(client, message):
             )
         )
     else:
+        blocklist_default_reason = await get_default_blocklist_reason(chat_id)
         if blocklist_default_reason is None:
             await message.reply(tr("setblocklistreason.no_default_blocklist_message_has_been_set"))
         else:

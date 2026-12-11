@@ -9,11 +9,8 @@ from pymongo.errors import PyMongoError
 from pyrogram import Client, filters
 from pyrogram.enums import ButtonStyle, ChatType
 from pyrogram.errors import (
-    ChatWriteForbidden,
     MessageNotModified,
     RPCError,
-    UserIsBlocked,
-    UserNotParticipant,
 )
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, User
 
@@ -23,11 +20,12 @@ from Emilia.custom_filter import auth, callbackquery, command, listen
 from Emilia.database.common import atomic_upsert
 from Emilia.locales import tr
 from Emilia.services.clone_runtime import clone_manager
+from Emilia.services.clones import get_clone_info_by_bot_id
+from Emilia.services.telegram_jobs import enqueue
 from Emilia.utils import http
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.net_guard import is_safe_url
-from Emilia.utils.tg_safe import flood_safe
 
 clone_db = db.clone
 startpic = db.startpic
@@ -38,10 +36,6 @@ clone_payments = db.clone_payments
 _PENDING_STARTPIC = {}
 
 _STARTPIC_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
-
-
-async def get_clone_info_by_bot_id(bot_id):
-    return await clone_db.find_one({"_id": bot_id})
 
 
 async def validate_token(token: str):
@@ -656,106 +650,21 @@ async def broadcast(client, message):
 
     wait = await message.reply_text(tr("clone.broadcasting_targets_may_take_while", broadcasting=n))
 
-    try:
-        if mode == "-all":
-            us, uf = await broadcast_to_users(bot_id, reply, wait)
-            cs, cf = await broadcast_to_chats(bot_id, reply, wait)
-            await wait.edit_text(
-                tr(
-                    "clone.broadcast_complete_users_success_failed_chats_success_failed",
-                    users_sent=us,
-                    users_failed=uf,
-                    chats_sent=cs,
-                    chats_failed=cf,
-                )
-            )
-        elif mode == "-users":
-            s, f = await broadcast_to_users(bot_id, reply, wait)
-            await wait.edit_text(
-                tr(
-                    "clone.user_broadcast_complete_users_success_failed",
-                    users_sent=s,
-                    users_failed=f,
-                )
-            )
-        else:
-            s, f = await broadcast_to_chats(bot_id, reply, wait)
-            await wait.edit_text(
-                tr(
-                    "clone.chat_broadcast_complete_chats_success_failed",
-                    chats_sent=s,
-                    chats_failed=f,
-                )
-            )
-    except (RPCError, PyMongoError, OSError):
-        LOGGER.exception("Broadcast failed")
-        await wait.edit_text(tr("clone.broadcast_failed"))
-
-
-async def broadcast_to_users(bot_id, message, wait):
-    cursor = db.users.find({"bot_ids": bot_id}, {"user_id": 1})
-    success, failed = 0, 0
-
-    async for doc in cursor:
-        uid = doc["user_id"]
-        try:
-            await flood_safe(lambda uid=uid: message.copy(uid))
-            success += 1
-            await asyncio.sleep(0.05)
-        except UserIsBlocked:
-            await db.users.update_one({"user_id": uid}, {"$pull": {"bot_ids": bot_id}})
-            failed += 1
-        except (RPCError, OSError):
-            failed += 1
-
-        if (success + failed) % 200 == 0:
-            chat_id = wait.chat.id
-            client = wait._client
-            try:
-                await wait.delete()
-            except (RPCError, OSError):
-                pass
-            try:
-                wait = await client.send_message(
-                    chat_id, tr("clone.broadcasting_done", success=success + failed)
-                )
-            except (RPCError, OSError):
-                pass
-
-    return success, failed
-
-
-async def broadcast_to_chats(bot_id, message, wait):
-    cursor = db.chats.find({"bot_ids": bot_id}, {"chat_id": 1})
-    success, failed = 0, 0
-
-    async for doc in cursor:
-        cid = doc["chat_id"]
-        try:
-            await flood_safe(lambda cid=cid: message.copy(cid))
-            success += 1
-            await asyncio.sleep(0.05)
-        except (ChatWriteForbidden, UserNotParticipant):
-            await db.chats.update_one({"chat_id": cid}, {"$pull": {"bot_ids": bot_id}})
-            failed += 1
-        except (RPCError, OSError):
-            failed += 1
-
-        if (success + failed) % 200 == 0:
-            chat_id = wait.chat.id
-            client = wait._client
-            try:
-                await wait.delete()
-            except (RPCError, OSError):
-                pass
-            try:
-                wait = await client.send_message(
-                    chat_id, tr("clone.broadcasting_done", success=success + failed)
-                )
-            except (RPCError, OSError):
-                pass
-
-    return success, failed
+    targets = {
+        "-all": ["users", "chats"],
+        "-users": ["users"],
+        "-chats": ["chats"],
+    }[mode]
+    await enqueue(
+        client,
+        "clone_broadcast",
+        message,
+        targets=targets,
+        owner_id=message.from_user.id,
+        chat_id=message.chat.id,
+        source_id=reply.id,
+        status_id=wait.id,
+    )
 
 
 @command("clonestats")

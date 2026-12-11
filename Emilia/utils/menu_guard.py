@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from inspect import isawaitable
 
 from pyrogram.enums import ChatType
+from pyrogram.errors import MessageIdInvalid
 from pyrogram.types import RichBlockButtons
 
 from Emilia.application import redis_client
@@ -30,7 +31,13 @@ def callback_is_present(client, query) -> bool:
         and message.sender_chat is not None
         and message.sender_chat.id == message.chat.id
     )
-    if not channel_post and (author is None or author.id != bot_id(client)):
+    # Kurigram's short send result can omit the author of our outgoing message.
+    outgoing_without_author = author is None and message.outgoing is True
+    if (
+        not channel_post
+        and not outgoing_without_author
+        and (author is None or author.id != bot_id(client))
+    ):
         return False
     markup = getattr(message, "reply_markup", None)
     rich_message = getattr(message, "rich_message", None)
@@ -47,6 +54,19 @@ def callback_is_present(client, query) -> bool:
             for button in block.buttons
         )
     )
+
+
+async def _refresh_callback_message(client, query):
+    message = query.message
+    if not message or not message.chat or not query.data or not query.from_user:
+        return False
+    if message.chat.type == ChatType.PRIVATE and message.chat.id != query.from_user.id:
+        return False
+    try:
+        query.message = await client.get_messages(message.chat.id, message.id, replies=0)
+    except MessageIdInvalid:
+        return False
+    return callback_is_present(client, query)
 
 
 MENU_TTL = 86400  # a day-old menu is scrollback, not a live workspace
@@ -112,7 +132,9 @@ class CallbackAccess:
                 await query.answer(tr(key), show_alert=True)
             return False
 
-        if not callback_is_present(client, query):
+        if not callback_is_present(client, query) and not await _refresh_callback_message(
+            client, query
+        ):
             return await deny("custom_filter.this_button_has_expired")
 
         from Emilia.utils.chat_status import has_chat_permission

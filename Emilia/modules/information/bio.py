@@ -12,7 +12,7 @@ from Emilia.database.karma import user_global_karma
 from Emilia.database.user_info import get_bio, get_me, set_bio, set_me
 from Emilia.locales import tr
 from Emilia.utils.auth import is_dev, is_owner
-from Emilia.utils.chat_context import effective_chat_id
+from Emilia.utils.chat_context import effective_chat, effective_chat_id
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.get_user import normalize_peer, reply_target, resolve_target
@@ -65,7 +65,7 @@ async def _info(_, message):
         LOGGER.debug("Optional karma lookup failed", exc_info=True)
 
     text += tr("bio.premium_user", premium_user="Yes" if user.is_premium else "No")
-    if (await _.get_chat(chat_id)).type in (enums.ChatType.GROUP, enums.ChatType.SUPERGROUP):
+    if effective_chat(message).type in (enums.ChatType.GROUP, enums.ChatType.SUPERGROUP):
         text += "\n**Presence**: "
         member = None
         try:

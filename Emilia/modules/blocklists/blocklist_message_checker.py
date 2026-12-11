@@ -3,16 +3,15 @@ import unicodedata
 from functools import lru_cache
 
 from pyrogram import Client, filters
-from redis.exceptions import RedisError
 
-from Emilia.application import LOGGER
 from Emilia.database.approval import is_approved
 from Emilia.database.blocklists import get_blocklist
 from Emilia.modules.blocklists.checker import blocklist_action
 from Emilia.utils.allowlist import extract_message_urls
-from Emilia.utils.chat_status import is_bot_admin, is_user_admin
+from Emilia.utils.chat_status import can_restrict_member, get_chat_member_cached, member_is_admin
+from Emilia.utils.client_context import bot_id
 from Emilia.utils.custom_emoji import extract_emojipack_tokens, is_emojipack_token
-from Emilia.utils.message_actor import actor_id, sender_entity
+from Emilia.utils.message_actor import actor_id, actor_user, is_anonymous_admin, sender_entity
 
 
 def _normalize(text: str) -> str:
@@ -38,47 +37,48 @@ async def blocklist_checker(client, message):
     if sender_entity(message) is None:
         return
     chat_id = message.chat.id
-
-    try:
-        if not await is_bot_admin(message, silent=True):
-            return
-        if await is_user_admin(message, silent=True):
-            return
-    except RedisError as exc:
-        LOGGER.warning(f"blocklist_checker admin-check failed in {chat_id}: {exc}")
+    blocklist = await get_blocklist(chat_id)
+    if not blocklist:
+        return
+    match = await _match_blocklist(
+        client, message, [entry["blocklist_text"] for entry in blocklist]
+    )
+    if match is None:
         return
 
-    user_id = actor_id(message)
-
-    if await is_approved(chat_id, user_id):
+    if is_anonymous_admin(message) or await is_approved(chat_id, actor_id(message)):
         return
-
-    blocklist_data = await get_blocklist(chat_id)
-    if not blocklist_data:
+    user = actor_user(message)
+    if user is not None and not await can_restrict_member(message, user.id):
         return
+    bot_member = await get_chat_member_cached(
+        client, chat_id, bot_id(client), fresh=True, strict=True
+    )
+    if not member_is_admin(bot_member):
+        return
+    await blocklist_action(client, message, match, bot_member)
 
-    blocklist_items = [b["blocklist_text"] for b in blocklist_data]
 
-    message_text = extract_text(message)
+async def _match_blocklist(client, message, blocklist_items):
     emojipack_blocklists = {item.lower() for item in blocklist_items if is_emojipack_token(item)}
     if emojipack_blocklists:
         message_packs = await extract_emojipack_tokens(client, message)
         for pack in message_packs:
             if pack in emojipack_blocklists:
-                await blocklist_action(client, message, pack)
-                return
+                return pack
 
+    urls = None
     for item in blocklist_items:
         if is_emojipack_token(item) or "*" not in item:
             continue
         star_position = item.index("*")
         if star_position > 0 and item[star_position - 1] == "/":
             block_char = item[:star_position]
-            urls = extract_message_urls(message)
+            if urls is None:
+                urls = extract_message_urls(message)
             for url in urls:
                 if block_char in url:
-                    await blocklist_action(client, message, f"{block_char}*")
-                    return
+                    return f"{block_char}*"
 
         elif star_position + 1 < len(item) and item[star_position + 1] == ".":
             if message.document or message.animation:
@@ -89,15 +89,14 @@ async def blocklist_checker(client, message):
                 elif message.animation:
                     file_name = message.animation.file_name
                 if file_name and file_name.endswith(extensions):
-                    await blocklist_action(client, message, f"*{extensions}")
-                    return
+                    return f"*{extensions}"
 
-    if message_text:
+    if message_text := extract_text(message):
         normalized_text = _normalize(message_text)
         for word, pattern in _get_compiled_patterns(tuple(blocklist_items)):
             if pattern.search(normalized_text):
-                await blocklist_action(client, message, word)
-                return
+                return word
+    return None
 
 
 def extract_text(message) -> str:

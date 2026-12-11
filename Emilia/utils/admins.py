@@ -1,9 +1,7 @@
-import time
 from datetime import UTC, datetime
 
 from Emilia.application import db
 from Emilia.database.common import atomic_upsert
-from Emilia.locales import tr
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.get_user import resolve_target
 
@@ -12,33 +10,6 @@ cache_collection = db.admincache
 
 async def get_user_reason(event, *, allow_chats=False):
     return await resolve_target(event, allow_chats=allow_chats)
-
-
-async def extract_time(message, time_val):
-    parts = (time_val or "").split(maxsplit=1)
-    time_val = parts[0] if parts else ""
-    if any(time_val.endswith(unit) for unit in ("m", "h", "d")):
-        unit = time_val[-1]
-        time_num = time_val[:-1]  # type: str
-        if (
-            len(time_num) > 9
-            or not time_num.isascii()
-            or not time_num.isdigit()
-            or int(time_num) <= 0
-        ):
-            await message.reply_text(tr("admins.invalid_time_amount_specified"))
-            return None
-        if unit == "m":
-            bantime = int(time.time() + int(time_num) * 60)
-        elif unit == "h":
-            bantime = int(time.time() + int(time_num) * 60 * 60)
-        elif unit == "d":
-            bantime = int(time.time() + int(time_num) * 24 * 60 * 60)
-        else:
-            return
-        return bantime
-    else:
-        return None
 
 
 def get_time(time: int):

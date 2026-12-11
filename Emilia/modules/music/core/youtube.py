@@ -24,7 +24,7 @@ from Emilia.modules.music.utils.store import (
     set_cached_media,
     set_cached_meta,
 )
-from Emilia.utils.errors import UserFacingError
+from Emilia.utils.errors import UserFacingError, report_error
 from Emilia.utils.tasks import spawn
 
 LOGGER = logging.getLogger(__name__)
@@ -76,7 +76,7 @@ def _build_ydl_opts(extract_audio=True, is_video=False, use_cookies=True, *, can
             max(data.get("downloaded_bytes") or 0, data.get("total_bytes") or 0)
             > Config.MUSIC_MAX_DOWNLOAD_BYTES
         ):
-            raise yt_dlp.utils.DownloadError("Music download exceeds the configured size limit")
+            raise UserFacingError("music.download_too_large")
 
     opts = {
         "quiet": True,
@@ -164,6 +164,19 @@ async def _yt_run(func, *args, executor=None, **kwargs):
         raise
 
 
+def _track_metadata(entry):
+    video_id = entry.get("id", "")
+    return {
+        "id": video_id,
+        "title": entry.get("title", "Unknown"),
+        "uploader": entry.get("channel", "YouTube"),
+        "thumbnail": entry.get("thumbnail") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+        "duration": entry.get("duration") or 0,
+        "webpage_url": entry.get("webpage_url", f"https://www.youtube.com/watch?v={video_id}"),
+        "source": "youtube",
+    }
+
+
 async def search_youtube(query: str, limit: int = 8):
     def _search(*, cancel_event):
         with ReadOnlyCookieYoutubeDL(
@@ -174,24 +187,7 @@ async def search_youtube(query: str, limit: int = 8):
 
     try:
         entries = await _yt_run(_search)
-        candidates = []
-        for entry in entries:
-            vid = entry.get("id", "")
-            candidates.append(
-                {
-                    "id": vid,
-                    "title": entry.get("title", "Unknown"),
-                    "uploader": entry.get("channel", "YouTube"),
-                    "thumbnail": entry.get("thumbnail")
-                    or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
-                    "duration": entry.get("duration") or 0,
-                    "webpage_url": entry.get(
-                        "webpage_url", f"https://www.youtube.com/watch?v={vid}"
-                    ),
-                    "source": "youtube",
-                }
-            )
-        return candidates
+        return [_track_metadata(entry) for entry in entries]
     except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError, TimeoutError) as e:
         raise UserFacingError("music.source_unavailable") from e
 
@@ -210,16 +206,7 @@ async def get_yt_metadata_from_url(url: str):
         info = await _yt_run(_meta)
         if not info:
             return None
-        vid = info.get("id", "")
-        return {
-            "id": vid,
-            "title": info.get("title", "Unknown"),
-            "uploader": info.get("channel", "YouTube"),
-            "thumbnail": info.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
-            "duration": info.get("duration") or 0,
-            "webpage_url": info.get("webpage_url", f"https://www.youtube.com/watch?v={vid}"),
-            "source": "youtube",
-        }
+        return _track_metadata(info)
     except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError, TimeoutError) as e:
         raise UserFacingError("music.source_unavailable") from e
 
@@ -266,14 +253,16 @@ async def download_youtube_audio(
             size = os.path.getsize(filename)
             if size > Config.MUSIC_MAX_DOWNLOAD_BYTES:
                 Path(filename).unlink()
-                raise ValueError("Music download exceeds the configured size limit")
+                raise UserFacingError("music.download_too_large")
             local_path = cached_media_path(filename)
             if local_path is None:
                 raise ValueError("Invalid downloaded music path")
             LOGGER.info("[Music] Downloaded %s to %s (%d bytes)", video_id, local_path, size)
             return local_path
         raise OSError("YouTube download returned no existing media file")
-    except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError, ValueError, TimeoutError) as e:
+    except UserFacingError:
+        raise
+    except (yt_dlp.utils.YoutubeDLError, OSError, RuntimeError, ValueError) as e:
         raise UserFacingError("music.source_unavailable") from e
 
 
@@ -294,7 +283,7 @@ async def _upload_to_event_logs(
                 )
                 if msg:
                     return msg.id
-            except (RPCError, OSError) as e:
+            except RPCError as e:
                 LOGGER.debug("[Music] send_video upload to EVENT_LOGS fallback: %s", e)
         else:
             # Audio mode (/play): upload as audio first (native audio player with metadata)
@@ -308,7 +297,7 @@ async def _upload_to_event_logs(
                 )
                 if msg:
                     return msg.id
-            except (RPCError, OSError) as e:
+            except RPCError as e:
                 LOGGER.debug("[Music] send_audio upload to EVENT_LOGS fallback: %s", e)
 
         # Fallback to send_document if specific media upload fails
@@ -320,7 +309,7 @@ async def _upload_to_event_logs(
         if msg:
             return msg.id
     except (RPCError, OSError, ValueError) as e:
-        LOGGER.warning("[Music] Failed to upload to EVENT_LOGS: %s", e)
+        await report_error("music.cache_upload", e, video_id=track_info.get("id"))
     return None
 
 
@@ -538,25 +527,7 @@ async def get_playlist_tracks(playlist_id: str, limit: int = 100):
             info = ydl.extract_info(url, download=False)
             if not info:
                 return []
-            entries = info.get("entries", [])[:limit]
-            tracks = []
-            for entry in entries:
-                vid = entry.get("id", "")
-                tracks.append(
-                    {
-                        "id": vid,
-                        "title": entry.get("title", "Unknown"),
-                        "uploader": entry.get("channel", "YouTube"),
-                        "thumbnail": entry.get("thumbnail")
-                        or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
-                        "duration": entry.get("duration") or 0,
-                        "webpage_url": entry.get(
-                            "webpage_url", f"https://www.youtube.com/watch?v={vid}"
-                        ),
-                        "source": "youtube",
-                    }
-                )
-            return tracks
+            return [_track_metadata(entry) for entry in info.get("entries", [])[:limit]]
 
     try:
         return await _yt_run(_fetch)
@@ -590,20 +561,7 @@ async def get_related_tracks(video_id: str, limit: int = 25) -> list[dict]:
                 vid = entry.get("id", "")
                 if not vid or vid == video_id:
                     continue
-                tracks.append(
-                    {
-                        "id": vid,
-                        "title": entry.get("title", "Unknown"),
-                        "uploader": entry.get("channel", "YouTube"),
-                        "thumbnail": entry.get("thumbnail")
-                        or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
-                        "duration": entry.get("duration") or 0,
-                        "webpage_url": entry.get(
-                            "webpage_url", f"https://www.youtube.com/watch?v={vid}"
-                        ),
-                        "source": "youtube",
-                    }
-                )
+                tracks.append(_track_metadata(entry))
                 if len(tracks) >= limit:
                     break
             return tracks

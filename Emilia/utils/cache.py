@@ -2,16 +2,18 @@ import asyncio
 import hashlib
 import inspect
 import logging
+import random
 import time
 import uuid
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from functools import wraps
+from json import JSONDecodeError
 
-import orjson
+from redis.exceptions import RedisError
 
 from Emilia.config import Config
-from Emilia.utils.tasks import finish_cleanup
+from Emilia.utils.json_codec import decode_json, encode_json
 
 LOGGER = logging.getLogger(__name__)
 
@@ -33,8 +35,8 @@ class SimpleCache:
             raise ValueError("The L1 cache bound must be a positive integer")
         self._default_ttl = default_ttl
         self._redis = redis_client
-        self._pubsub = None
         self._listener_task = None
+        self._coherent = False
         prefix = Config.CACHE_NAMESPACE.strip(":")
         self._namespace = f"{prefix}:{namespace}" if prefix else namespace
         self._instance_id = uuid.uuid4().hex
@@ -70,25 +72,11 @@ class SimpleCache:
     async def start(self):
         async with self._start_lock:
             if self._running:
-                if self._listener_task.done():
-                    self._listener_task.result()
                 return
             if self._redis is None:
                 from Emilia.application import redis_client
 
                 self._redis = redis_client
-            await self._redis.ping()
-            self._pubsub = self._redis.pubsub()
-            try:
-                await self._pubsub.subscribe(self._channel_name)
-                while True:
-                    acknowledgement = await self._pubsub.get_message(timeout=1.0)
-                    if acknowledgement and acknowledgement["type"] == "subscribe":
-                        break
-            except BaseException:
-                await finish_cleanup(self._pubsub.aclose())
-                self._pubsub = None
-                raise
             self._running = True
             # Every cache shares the application's pool. PubSub reserves its own
             # connection and polls within the pool's ordinary socket timeout.
@@ -99,8 +87,6 @@ class SimpleCache:
     async def _ensure_running(self):
         if not self._running:
             await self.start()
-        elif self._listener_task.done():
-            self._listener_task.result()
 
     async def stop(self):
         self._running = False
@@ -108,9 +94,6 @@ class SimpleCache:
             self._listener_task.cancel()
             await asyncio.gather(self._listener_task, return_exceptions=True)
             self._listener_task = None
-        if self._pubsub is not None:
-            await self._pubsub.aclose()
-            self._pubsub = None
         pending = list(self._inflight.values())
         for task in pending:
             task.cancel()
@@ -138,7 +121,7 @@ class SimpleCache:
         """Return (found, value), including cached None and empty results."""
         await self._ensure_running()
         key = str(key)
-        entry = self._l1_cache.get(key)
+        entry = self._l1_cache.get(key) if self._coherent else None
         if entry is not None:
             if not self._is_expired(entry):
                 self._l1_cache.move_to_end(key)
@@ -155,13 +138,14 @@ class SimpleCache:
                 continue
             if raw is not None and remaining != -2:
                 try:
-                    value = orjson.loads(raw)
-                except orjson.JSONDecodeError:
+                    value = decode_json(raw)
+                except JSONDecodeError:
                     LOGGER.warning("Invalid cached JSON: %s", self._namespace)
                     break
                 ttl = self._default_ttl if remaining == -1 else remaining / 1000
                 if ttl > 0:
-                    self._store_l1(key, value, started + min(ttl, self._default_ttl))
+                    if self._coherent:
+                        self._store_l1(key, value, started + min(ttl, self._default_ttl))
                     return True, value
             return False, None
         return False, None
@@ -183,15 +167,15 @@ class SimpleCache:
         if ttl <= 0:
             await self._delete_redis(key)
             return
-        encoded = orjson.dumps(value)
+        encoded = encode_json(value)
         milliseconds = max(1, int(ttl * 1000))
         started = time.monotonic()
         epoch = self._epoch
         pipe = self._redis.pipeline(transaction=True)
         pipe.set(self._rkey(key), encoded, px=milliseconds)
-        pipe.publish(self._channel_name, orjson.dumps({"i": self._instance_id, "k": key}))
+        pipe.publish(self._channel_name, encode_json({"i": self._instance_id, "k": key}))
         await pipe.execute()
-        if epoch == self._epoch:
+        if self._coherent and epoch == self._epoch:
             self._store_l1(key, value, started + milliseconds / 1000)
 
     async def delete(self, key):
@@ -205,7 +189,7 @@ class SimpleCache:
     async def _delete_redis(self, key):
         pipe = self._redis.pipeline(transaction=True)
         pipe.delete(self._rkey(key))
-        pipe.publish(self._channel_name, orjson.dumps({"i": self._instance_id, "k": key}))
+        pipe.publish(self._channel_name, encode_json({"i": self._instance_id, "k": key}))
         await pipe.execute()
         self._invalidate(key)
 
@@ -221,34 +205,60 @@ class SimpleCache:
         if batch:
             await self._redis.unlink(*batch)
         await self._redis.publish(
-            self._channel_name, orjson.dumps({"i": self._instance_id, "k": "__ALL__"})
+            self._channel_name, encode_json({"i": self._instance_id, "k": "__ALL__"})
         )
         self._invalidate_all()
 
     async def _listen_for_invalidation(self):
-        try:
-            while self._running:
-                message = await self._pubsub.get_message(
-                    ignore_subscribe_messages=True, timeout=1.0
-                )
-                if message is None:
-                    await asyncio.sleep(0)
-                    continue
-                try:
-                    payload = orjson.loads(message["data"])
-                except (orjson.JSONDecodeError, KeyError, TypeError):
-                    continue
-                if not isinstance(payload, dict) or payload.get("i") == self._instance_id:
-                    continue
-                key = payload.get("k")
-                if key == "__ALL__":
-                    self._invalidate_all()
-                elif isinstance(key, str):
-                    self._invalidate(key)
-        finally:
+        delay = 1.0
+        unavailable = False
+        while self._running:
+            try:
+                async with self._redis.pubsub() as pubsub:
+                    await pubsub.subscribe(self._channel_name)
+                    async with asyncio.timeout(5):
+                        while not self._coherent:
+                            await self._read_invalidation(pubsub)
+                    if unavailable:
+                        LOGGER.info("Cache invalidation recovered: %s", self._namespace)
+                    unavailable = False
+                    delay = 1.0
+                    while self._running:
+                        await self._read_invalidation(pubsub)
+            except (RedisError, TimeoutError, OSError):
+                if not unavailable:
+                    LOGGER.warning("Cache invalidation disconnected: %s", self._namespace)
+                unavailable = True
+            except Exception:
+                LOGGER.exception("Cache invalidation stopped: %s", self._namespace)
+                return
+            finally:
+                self._coherent = False
+                self._invalidate_all()
+            await asyncio.sleep(delay * random.uniform(0.8, 1.2))
+            delay = min(delay * 2, 30)
+
+    async def _read_invalidation(self, pubsub):
+        message = await pubsub.get_message(timeout=1.0)
+        if message is None:
+            return
+        if message["type"] == "subscribe":
             self._invalidate_all()
-            await self._pubsub.aclose()
-            self._pubsub = None
+            self._coherent = True
+            return
+        if message["type"] != "message":
+            return
+        try:
+            payload = decode_json(message["data"])
+        except (JSONDecodeError, KeyError, TypeError):
+            return
+        if not isinstance(payload, dict) or payload.get("i") == self._instance_id:
+            return
+        key = payload.get("k")
+        if key == "__ALL__":
+            self._invalidate_all()
+        elif isinstance(key, str):
+            self._invalidate(key)
 
     def cleanup_expired(self):
         for key in list(self._l1_cache):
@@ -268,7 +278,7 @@ class SimpleCache:
             async def load():
                 result = await loader()
                 async with self._mutation_lock(key):
-                    if key not in self._invalidated:
+                    if self._coherent and key not in self._invalidated:
                         await self._set(key, result, ttl)
                         if key in self._invalidated:
                             # An event received during the Redis write means
@@ -310,7 +320,7 @@ def cached_db_call(cache_instance, ttl=None):
             arguments.apply_defaults()
             identity = [func.__module__, func.__qualname__, arguments.arguments]
             return hashlib.sha256(
-                orjson.dumps(identity, option=orjson.OPT_SORT_KEYS, default=repr)
+                encode_json(identity, sort_keys=True, default=repr).encode()
             ).hexdigest()
 
         @wraps(func)

@@ -1,5 +1,7 @@
+import asyncio
 import html
 import itertools
+import logging
 import re
 import time
 import traceback
@@ -8,10 +10,8 @@ from functools import wraps
 
 import pyrogram
 from pyrogram.enums import ChatType
-from pyrogram.errors.exceptions.forbidden_403 import ChatWriteForbidden
 from pyrogram.filters import Filter, create
 from pyrogram.handlers import CallbackQueryHandler
-from redis.exceptions import RedisError
 
 from Emilia.application import LOGGER, pgram
 from Emilia.config import Config
@@ -34,8 +34,10 @@ from Emilia.utils.errors import (
     telegram_error_text,
 )
 from Emilia.utils.menu_guard import CallbackAccess
-from Emilia.utils.metrics import track_command
+from Emilia.utils.metrics import observe_request, track_command
+from Emilia.utils.request_scope import REQUEST_SCOPE, RequestScope
 from Emilia.utils.trace import COMMAND_ERRORS, TRACE_ID
+from Emilia.utils.write_guard import MUTED_CHAT_ERRORS
 
 DISABLE_COMMANDS = []
 CONNECTED_COMMANDS = {}
@@ -80,6 +82,8 @@ def unified_wrapper(
         previous_context = reset_context(message)
 
         start_time = time.perf_counter()
+        request = RequestScope(asyncio.current_task(), started=start_time)
+        request_token = REQUEST_SCOPE.set(request)
 
         trace = f"{chat_id}:{message_id}"
         metadata = {
@@ -139,8 +143,7 @@ def unified_wrapper(
             raise
         except pyrogram.errors.MessageNotModified:
             return
-        except ChatWriteForbidden as e:
-            await report_error(command_name, e, **metadata)
+        except MUTED_CHAT_ERRORS as e:
             LOGGER.warning(
                 "command_write_forbidden",
                 extra={
@@ -166,6 +169,8 @@ def unified_wrapper(
                         await update.answer(error_text, show_alert=True)
                     elif command_name != "inline_query":
                         await update.reply_text(error_text)
+                except MUTED_CHAT_ERRORS:
+                    pass
                 except pyrogram.errors.RPCError as reply_error:
                     await report_error("command.reply", reply_error, **metadata)
                 return
@@ -202,6 +207,8 @@ def unified_wrapper(
                         if isinstance(e, UserFacingError)
                         else tr("custom_filter.something_went_wrong_running_that_command_the")
                     )
+            except MUTED_CHAT_ERRORS:
+                pass
             except pyrogram.errors.RPCError as reply_error:
                 await report_error("command.reply", reply_error, **metadata)
             return
@@ -211,15 +218,11 @@ def unified_wrapper(
             TRACE_ID.reset(trace_token)
             COMMAND_ERRORS.reset(errors_token)
             COMMAND_HELP.reset(help_token)
-            try:
-                await track_command(command_name)
-            except RedisError as e:
-                LOGGER.warning(
-                    "command_metrics_error",
-                    extra={
-                        "emilia": {**metadata, "event": "command_metrics_error", "error": str(e)}
-                    },
-                )
+            REQUEST_SCOPE.reset(request_token)
+            track_command(command_name)
+            observe_request(round((time.perf_counter() - start_time) * 1000), request.timing())
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                LOGGER.debug("request_timing", extra={"emilia": {**metadata, **request.timing()}})
 
         duration = time.perf_counter() - start_time
         payload = {
@@ -227,6 +230,7 @@ def unified_wrapper(
                 **metadata,
                 "event": "command_failed" if command_errors else "command_success",
                 "duration": duration,
+                **request.timing(),
             }
         }
         if command_errors:
@@ -508,7 +512,7 @@ async def _expired_callback_catchall(client, query):
     if getattr(query, "_emilia_handled", False):
         return
     try:
-        await query.answer(tr("custom_filter.this_button_has_expired"), cache_time=5)
+        await query.answer(tr("custom_filter.unrecognized_button"), cache_time=5)
     except pyrogram.errors.RPCError:
         pass
 

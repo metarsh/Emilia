@@ -7,10 +7,12 @@ from pyrogram.errors import RPCError
 
 from Emilia.config import Config
 from Emilia.utils.trace import COMMAND_ERRORS, TRACE_ID
+from Emilia.utils.write_guard import is_upload_part_timeout
 
 _TOKEN = re.compile(r"(?:bot)?\d{5,15}:[A-Za-z0-9_-]{20,}")
 _URI = re.compile(r"((?:mongodb(?:\+srv)?|rediss?|postgres(?:ql)?)://)[^\s\"']+")
 _PARAM = re.compile(r"(?i)((?:api[_-]?key|token|password|secret|authorization)=)[^&\s\"']+")
+_INVITE = re.compile(r"(?i)(?:https?://)?(?:t\.me|telegram\.me)/(?:\+|joinchat/)[A-Za-z0-9_-]+")
 _VALUES = tuple(
     str(getattr(Config, name))
     for name in (
@@ -31,6 +33,7 @@ _VALUES = tuple(
 
 
 def redact(message: str) -> str:
+    message = _INVITE.sub("[redacted invite]", str(message))
     message = _TOKEN.sub("[redacted token]", str(message))
     message = _URI.sub(r"\1[redacted]", message)
     message = _PARAM.sub(r"\1[redacted]", message)
@@ -39,10 +42,26 @@ def redact(message: str) -> str:
     return message
 
 
+def is_transport_attempt(record: logging.LogRecord) -> bool:
+    if record.name == "pyrogram.connection.transport.tcp.tcp":
+        return record.getMessage().startswith(
+            ("Send failed: BrokenPipeError", "Send failed: ConnectionResetError")
+        )
+    return (
+        record.name == "pyrogram.methods.advanced.save_file"
+        and record.exc_info is not None
+        and is_upload_part_timeout(record.exc_info[1])
+    )
+
+
 class RedactingQueueHandler(QueueHandler):
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
         errors = COMMAND_ERRORS.get()
-        if record.levelno >= logging.ERROR and errors is not None:
+        if (
+            record.levelno >= logging.ERROR
+            and errors is not None
+            and not is_transport_attempt(record)
+        ):
             errors.append(record.name)
         prepared = super().prepare(record)
         prepared.msg = redact(prepared.getMessage())

@@ -17,8 +17,8 @@ async def logcategories(client, message):
     if not await is_user_admin(message, chat_id=chat_id):
         return
 
-    if await get_set_channel(chat_id) is not None:
-        channel_title = await get_set_channel(chat_id)
+    channel_title = await get_set_channel(chat_id)
+    if channel_title is not None:
         await message.reply(
             tr(
                 "logchannel.i_am_currently_logging_admin_actions_in",

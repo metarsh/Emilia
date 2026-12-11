@@ -3,7 +3,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from pyrogram import Client
 from pyrogram.errors import (
     AccessTokenExpired,
     AccessTokenInvalid,
@@ -16,6 +15,7 @@ from Emilia.config import Config
 from Emilia.custom_filter import register_expired_callback_catchall
 from Emilia.services.client_lifecycle import stop_client
 from Emilia.services.plugins import plugin_config
+from Emilia.services.telegram_client import EmiliaClient
 from Emilia.utils.tasks import finish_cleanup
 
 
@@ -56,7 +56,7 @@ class CloneManager:
         try:
             async with asyncio.timeout(Config.CLONE_START_TIMEOUT), self._starts:
                 Path(Config.SESSION_DIRECTORY).mkdir(parents=True, exist_ok=True)
-                client = Client(
+                client = EmiliaClient(
                     name=f"emilia_clone_{int(bot_id)}",
                     api_id=Config.API_ID,
                     api_hash=Config.API_HASH,

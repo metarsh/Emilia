@@ -2,13 +2,13 @@ import asyncio
 import math
 import time
 
-import orjson
 from pymongo.errors import PyMongoError
 
 from Emilia.application import LOGGER, redis_client
 from Emilia.config import Config
 from Emilia.database import playlists as db
 from Emilia.locales import tr
+from Emilia.utils.json_codec import decode_json, encode_json
 
 MODE_GLYPH = {
     db.ACCESS_PRIVATE: "◌",
@@ -248,9 +248,7 @@ def _session_key(chat_id: int) -> str:
 async def session_start(chat_id: int, playlist_id: str, user_id: int, total: int) -> None:
     await redis_client.set(
         _session_key(chat_id),
-        orjson.dumps(
-            {"pid": playlist_id, "user": user_id, "total": max(total, 1), "played": 0}
-        ).decode(),
+        encode_json({"pid": playlist_id, "user": user_id, "total": max(total, 1), "played": 0}),
         ex=_SESSION_TTL,
     )
 
@@ -290,7 +288,7 @@ async def session_finish(chat_id: int) -> None:
     raw = await redis_client.getdel(_session_key(chat_id))
     if not raw:
         return
-    state = orjson.loads(raw)
+    state = decode_json(raw)
     completion = min(1.0, state["played"] / state["total"])
     await db.record_play(state["pid"], state["user"], completion)
 

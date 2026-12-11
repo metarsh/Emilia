@@ -242,10 +242,14 @@ async def dispatch_text_math_captcha(
                 challenge.get("private_chat_id", user_id),
                 image,
                 caption=_caption(challenge, progress, caption),
-                reply_markup=_keyboard({**challenge, "choices": choices}),
             )
-            if await captcha.bind_prompt(
-                challenge, sent, choices=choices, answer=answer, rendered=rendered
+            if await captcha.publish_prompt(
+                challenge,
+                sent,
+                _keyboard({**challenge, "choices": choices}),
+                choices=choices,
+                answer=answer,
+                rendered=rendered,
             ):
                 return sent
             await sent.delete()

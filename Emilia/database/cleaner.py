@@ -17,12 +17,8 @@ async def set_cleancommand(chat_id: int, enable: bool):
 
 
 async def get_cleancommand(chat_id: int) -> bool:
-    doc = await cleanerdb.find_one(
-        {"chat_id": chat_id}, {"_id": 0, "chat_id": 1, "clean_command": 1}
-    )
-    if doc is None:
-        return False
-    return doc["clean_command"]
+    doc = await cleanerdb.find_one({"chat_id": chat_id}, {"_id": 0, "clean_command": 1})
+    return (doc or {}).get("clean_command", False)
 
 
 async def get_cleancommand_cached(chat_id: int) -> bool:

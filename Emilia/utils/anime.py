@@ -17,7 +17,6 @@ from pyrogram.types import (
 from Emilia.application import LOGGER, db
 from Emilia.config import Config
 from Emilia.locales import tr
-from Emilia.services.scheduler import ManagedScheduler
 from Emilia.utils.anime_callbacks import list_callback
 from Emilia.utils.chat_status import has_chat_permission
 from Emilia.utils.http import post
@@ -310,50 +309,25 @@ async def get_btns(
                         )
                     ]
                 )
-    if (lsqry is not None) and (len(result) != 1):
-        if lspage == 1:
-            if result[1][1] is True:
-                buttons.append(
-                    [
-                        InlineKeyboardButton(
-                            text=tr("buttons.next_arrow"),
-                            callback_data=(
-                                f"page_{media}{qry}_{int(lspage) + 1}_{str(auth)}_{user}"
-                            ),
-                        )
-                    ]
+    if lsqry is not None and len(result) != 1:
+        navigation = []
+        has_next = result[1][1]
+        if lspage != 1:
+            navigation.append(
+                InlineKeyboardButton(
+                    tr("buttons.previous_arrow"),
+                    callback_data=f"page_{media}{qry}_{int(lspage) - 1}_{auth}_{user}",
                 )
-            else:
-                pass
-        elif lspage != 1:
-            if result[1][1] is False:
-                buttons.append(
-                    [
-                        InlineKeyboardButton(
-                            text=tr("buttons.previous_arrow"),
-                            callback_data=(
-                                f"page_{media}{qry}_{int(lspage) - 1}_{str(auth)}_{user}"
-                            ),
-                        )
-                    ]
+            )
+        if (lspage == 1 and has_next is True) or (lspage != 1 and has_next is not False):
+            navigation.append(
+                InlineKeyboardButton(
+                    tr("buttons.next_arrow"),
+                    callback_data=f"page_{media}{qry}_{int(lspage) + 1}_{auth}_{user}",
                 )
-            else:
-                buttons.append(
-                    [
-                        InlineKeyboardButton(
-                            text=tr("buttons.previous_arrow"),
-                            callback_data=(
-                                f"page_{media}{qry}_{int(lspage) - 1}_{str(auth)}_{user}"
-                            ),
-                        ),
-                        InlineKeyboardButton(
-                            text=tr("buttons.next_arrow"),
-                            callback_data=(
-                                f"page_{media}{qry}_{int(lspage) + 1}_{str(auth)}_{user}"
-                            ),
-                        ),
-                    ]
-                )
+            )
+        if navigation:
+            buttons.append(navigation)
     return InlineKeyboardMarkup(buttons)
 
 
@@ -468,8 +442,3 @@ def remove_down_path_files():
                     LOGGER.warning("Could not clean download %s", entry.path, exc_info=True)
     except OSError:
         LOGGER.warning("Could not read downloads directory %s", Config.DOWN_PATH, exc_info=True)
-
-
-j1 = ManagedScheduler(timezone=Config.TIMEZONE)
-j1.add_job(remove_useless_elements, "interval", minutes=3)
-j1.add_job(remove_down_path_files, "interval", minutes=5)

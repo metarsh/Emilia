@@ -63,17 +63,17 @@ async def _cleancommand(_, message):
 
 @Client.on_message(filters.group | filters.private, group=16)
 async def _delmessage(_, message):
-    if not message.chat:
-        return
-    chat_id = message.chat.id
-    if not await get_cleancommand_cached(chat_id):
-        return
     entities = message.entities or message.caption_entities
-    if not entities:
+    if (
+        not message.chat
+        or not entities
+        or entities[0].offset != 0
+        or entities[0].type != MessageEntityType.BOT_COMMAND
+    ):
+        return
+    if not await get_cleancommand_cached(message.chat.id):
         return
     try:
-        first_entity = entities[0]
-        if first_entity.offset == 0 and first_entity.type == MessageEntityType.BOT_COMMAND:
-            await message.delete()
+        await message.delete()
     except RPCError:
         pass

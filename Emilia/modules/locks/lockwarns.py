@@ -23,12 +23,12 @@ async def lockwarns(client, message):
     if len(message.text.split()) >= 2:
         args = message.text.split()[1]
         if args in LOCKWARN_TRUE:
-            await message.reply(tr("lockwarns.lock_warns_have_been_enabled_any_user"))
             await set_lockwarn_db(chat_id, True)
+            await message.reply(tr("lockwarns.lock_warns_have_been_enabled_any_user"))
 
         elif args in LOCKWARN_FALSE:
-            await message.reply(tr("lockwarns.lock_warns_have_been_disabled_any_user"))
             await set_lockwarn_db(chat_id, False)
+            await message.reply(tr("lockwarns.lock_warns_have_been_disabled_any_user"))
 
         else:
             await message.reply(tr("errors.invalid_toggle"))

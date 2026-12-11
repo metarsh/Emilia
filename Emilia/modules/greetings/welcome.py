@@ -1,5 +1,3 @@
-from pyrogram.types import InlineKeyboardMarkup
-
 from Emilia.custom_filter import command
 from Emilia.database.welcome import (
     DEFAUT_WELCOME,
@@ -9,19 +7,15 @@ from Emilia.database.welcome import (
     GetWelcomemessageOnOff,
     SetWelcomeMessageOnOff,
     isGetCaptcha,
-    isWelcome,
 )
 from Emilia.locales import tr
-from Emilia.utils.button_gen import button_markdown_parser
 from Emilia.utils.chat_context import effective_chat_id
 from Emilia.utils.chat_status import check_user
 from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.message_actor import actor_user
+from Emilia.utils.toggle import parse_toggle
 from Emilia.utils.welcome_format import DefaultWelcomeFillings
-from Emilia.utils.welcome_sender import SendWelcomeMessage
-
-WELCOME_TRUE = ["on", "yes"]
-WELCOME_FALSE = ["off", "no"]
+from Emilia.utils.welcome_sender import send_greeting_preview
 
 
 @command("welcome", allow_connected=True, chat_scope="group")
@@ -32,37 +26,30 @@ async def Welcome(client, message):
     if not await check_user(message, privileges="can_change_info"):
         return
 
-    if len(message.text.split()) >= 2:
-        GetWelcomeArg = message.text.split()[1]
-        if GetWelcomeArg in WELCOME_TRUE:
-            await SetWelcomeMessageOnOff(chat_id, welcome_message=True)
-            await message.reply(tr("welcome.i_ll_be_welcoming_all_new_members"))
-
-        elif GetWelcomeArg in WELCOME_FALSE:
-            await SetWelcomeMessageOnOff(chat_id, welcome_message=False)
-            await message.reply(tr("welcome.i_ll_stay_quiet_when_new_members"))
-
-        elif GetWelcomeArg == "noformat":
-            await welcomeformat(message, chat_id, noformat=True)
-
-        else:
-            await message.reply(tr("errors.invalid_toggle"))
-
-    elif len(message.text.split()) == 1:
-        await welcomeformat(message, chat_id, noformat=False)
+    words = message.text.split()
+    if len(words) == 1:
+        return await welcomeformat(message, chat_id, noformat=False)
+    if not words:
+        return
+    if words[1] == "noformat":
+        return await welcomeformat(message, chat_id, noformat=True)
+    enabled = parse_toggle(words[1])
+    if enabled is None:
+        await message.reply(tr("errors.invalid_toggle"))
+        return
+    await SetWelcomeMessageOnOff(chat_id, welcome_message=enabled)
+    await message.reply(
+        tr(
+            "welcome.i_ll_be_welcoming_all_new_members"
+            if enabled
+            else "welcome.i_ll_stay_quiet_when_new_members"
+        )
+    )
 
 
 async def welcomeformat(message, chat_id, noformat=True):
-    if await GetWelcomemessageOnOff(chat_id):
-        WelcomeMessage = "true"
-    else:
-        WelcomeMessage = "false"
-
-    if await GetCleanService(chat_id):
-        CleanService = "true"
-    else:
-        CleanService = "false"
-
+    welcome = "true" if await GetWelcomemessageOnOff(chat_id) else "false"
+    clean = "true" if await GetCleanService(chat_id) else "false"
     if await isGetCaptcha(chat_id):
         captcha_mode, captcha_text, captcha_kick_time = await GetCaptchaSettings(chat_id)
 
@@ -86,40 +73,17 @@ async def welcomeformat(message, chat_id, noformat=True):
 
     WELCOME_MESSAGE = tr(
         "welcome.am_currently_welcoming_users_am_currently_deleting_services",
-        welcomemessage=WelcomeMessage,
-        cleanservice=CleanService,
+        welcomemessage=welcome,
+        cleanservice=clean,
         captcha=captcha,
     )
 
     WelcomeSentMessage = await message.reply(WELCOME_MESSAGE)
 
-    if await isWelcome(chat_id):
-        Content, Text, DataType = await GetWelcome(chat_id)
-        Text, buttons = button_markdown_parser(Text)
-
-        reply_markup = None
-        if len(buttons) > 0:
-            reply_markup = InlineKeyboardMarkup(buttons)
-        if noformat:
-            WelcomeSentMessage = await SendWelcomeMessage(
-                message._client,
-                message,
-                None,
-                Content,
-                Text,
-                DataType,
-                reply_markup=reply_markup,
-            )
-        else:
-            WelcomeSentMessage = await SendWelcomeMessage(
-                message._client,
-                message,
-                actor_user(message),
-                Content,
-                Text,
-                DataType,
-                reply_markup=reply_markup,
-            )
+    greeting = await GetWelcome(chat_id)
+    if greeting and greeting[1]:
+        member = None if noformat else actor_user(message)
+        await send_greeting_preview(message._client, message, member, greeting)
     else:
         if noformat:
             await WelcomeSentMessage.reply(DEFAUT_WELCOME)

@@ -6,12 +6,12 @@ from Emilia.application import LOGGER
 from Emilia.custom_filter import callbackquery, command
 from Emilia.locales import tr
 from Emilia.utils.cb_token import stash, unstash
-from Emilia.utils.chat_status import check_user
+from Emilia.utils.chat_status import bot_has_permission, check_admins, check_user
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker, log_to_channel
 from Emilia.utils.errors import telegram_error_text
 from Emilia.utils.menu_guard import CallbackAccess
-from Emilia.utils.message_actor import actor_id, actor_user
+from Emilia.utils.message_actor import actor_id
 
 ACTION_VERBS = {
     "close": ("Close", "closed"),
@@ -31,8 +31,8 @@ def _detect_topic_id(message):
             continue
         if candidate.topic:
             return candidate.topic.id
-        if candidate.reply_to_top_message_id:
-            return candidate.reply_to_top_message_id
+        if candidate.message_thread_id:
+            return candidate.message_thread_id
         if candidate.forum_topic_created:
             return candidate.id
     return None
@@ -74,33 +74,26 @@ async def _run_topic_action(client, chat_id: int, topic_id: int, action: str):
 @anonadmin_checker
 @log_to_channel
 async def create_topic(client, message):
-
-    user_id = actor_id(message) if actor_user(message) else None
-    if not await check_user(message, user_id=user_id, privileges="can_manage_topics"):
-        return
+    if not message.chat.is_forum:
+        return await message.reply_text(tr("errors.forum_required"))
 
     name = _get_args_text(message)
     if not name:
         return await reply_usage(message, create_topic)
 
-    if message.chat.is_forum:
-        topic = await client.create_forum_topic(message.chat.id, name)
-        await message.reply_text(tr("topics.successfully_created_id", name=name, topic_id=topic.id))
-        await client.send_message(
-            message.chat.id,
-            tr("topics.congratulations_created_successfully_id", name=name, topic_id=topic.id),
-            message_thread_id=topic.id,
-        )
-        return "NEW_TOPIC", None, None
-    else:
-        return await message.reply_text(tr("errors.forum_required"))
+    if not await check_admins(message, privileges="can_manage_topics"):
+        return
+    topic = await client.create_forum_topic(message.chat.id, name)
+    await message.reply_text(tr("topics.successfully_created_id", name=name, topic_id=topic.id))
+    await client.send_message(
+        message.chat.id,
+        tr("topics.congratulations_created_successfully_id", name=name, topic_id=topic.id),
+        message_thread_id=topic.id,
+    )
+    return "NEW_TOPIC", None, None
 
 
 async def _topic_action_command(client, message, action: str, register_result: str):
-    user_id = message.from_user.id if message.from_user else None
-    if not await check_user(message, user_id=user_id, privileges="can_manage_topics"):
-        return
-
     if not message.chat.is_forum:
         return await message.reply_text(tr("errors.forum_required"))
 
@@ -109,10 +102,16 @@ async def _topic_action_command(client, message, action: str, register_result: s
     if text_arg:
         try:
             topic_id = int(text_arg)
-        except (ValueError, TypeError):
-            topic_id = None
-    if topic_id is None:
+        except ValueError:
+            return await message.reply_text(tr("topics.invalid_topic_id"))
+        if topic_id < 1:
+            return await message.reply_text(tr("topics.invalid_topic_id"))
+    else:
         topic_id = _detect_topic_id(message)
+    if action == "delete" and topic_id == 1:
+        return await message.reply_text(tr("topics.cannot_delete_general"))
+    if not await check_admins(message, privileges="can_manage_topics"):
+        return
     if topic_id is None:
         # No id could be inferred - the ID-based flow is scripting/automation
         # only; the actual UX is picking the topic from a button list.
@@ -155,6 +154,10 @@ async def open_topic(client, message):
 async def _topic_action_cb(client, query):
     action = query.matches[0].group(1)
     topic_id = int(query.matches[0].group(2))
+    if action == "delete" and topic_id == 1:
+        return await query.answer(tr("topics.cannot_delete_general"), show_alert=True)
+    if not await bot_has_permission(query, privileges="can_manage_topics"):
+        return
     _, past = ACTION_VERBS[action]
     try:
         await _run_topic_action(client, query.message.chat.id, topic_id, action)
@@ -169,9 +172,7 @@ async def _topic_action_cb(client, query):
 @anonadmin_checker
 @log_to_channel
 async def rename_topic(client, message):
-
-    user_id = actor_id(message) if actor_user(message) else None
-    if not await check_user(message, user_id=user_id, privileges="can_manage_topics"):
+    if not await check_admins(message, privileges="can_manage_topics"):
         return
 
     new_name = _get_args_text(message)
@@ -200,7 +201,7 @@ async def rename_topic(client, message):
                 {"name": new_name, "topics": [t.id for t in topics]},
                 ttl=300,
                 client=client,
-                user_id=user_id,
+                user_id=actor_id(message),
                 chat_id=prompt.chat.id,
                 message_id=prompt.id,
             )
@@ -245,6 +246,9 @@ async def _topic_rename_pick_cb(client, query):
             show_alert=True,
         )
 
+    if not await bot_has_permission(query, privileges="can_manage_topics"):
+        return
+
     if await unstash(query.matches[0].group(2), consume=True, **context) is None:
         return await query.answer(
             tr("topics.this_rename_request_expired_run_renametopic_again"),
@@ -265,9 +269,7 @@ async def _topic_rename_pick_cb(client, query):
 @command("topics", chat_scope="group")
 @anonadmin_checker
 async def list_topics(client, message):
-
-    user_id = actor_id(message) if actor_user(message) else None
-    if not await check_user(message, user_id=user_id, privileges="can_manage_topics"):
+    if not await check_user(message, privileges="can_manage_topics"):
         return
 
     if not message.chat.is_forum:

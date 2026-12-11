@@ -20,5 +20,7 @@ async def set_goodbye(client, message):
         return await message.reply(tr("set_goodbye.you_need_to_give_the_goodbye_message"))
 
     CONTENT, TEXT, DATATYPE = GetWelcomeMessage(message)
+    if DATATYPE is None:
+        return await message.reply(tr("set_goodbye.you_need_to_give_the_goodbye_message"))
     await SetGoodBye(ChatID, CONTENT, TEXT, DATATYPE)
     await message.reply(tr("set_goodbye.the_new_goodbye_message_has_been_saved"))

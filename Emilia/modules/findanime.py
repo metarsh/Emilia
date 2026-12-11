@@ -1,3 +1,7 @@
+from contextlib import suppress
+
+from pyrogram.errors import RPCError
+
 from Emilia.config import Config
 from Emilia.custom_filter import command
 from Emilia.locales import tr
@@ -43,15 +47,18 @@ async def saucenao_search(client, message):
         return await reply_usage(message)
     if not (reply.photo or reply.document):
         return await reply_usage(message)
-    if reply.document and reply.document.mime_type.split("/")[0] != "image":
+    if reply.document and not (reply.document.mime_type or "").startswith("image/"):
         return await reply_usage(message)
     url2 = await upload(reply)
     wait = await message.reply_text(tr("findanime.searching_for_the_image_on_saucenao"))
 
-    results = await search_image(url2)
-    top_result = get_top_result(results["results"])
-    if top_result:
-        await message.reply_text(tr("findanime.top_result", url=top_result["url"]))
-    else:
-        await message.reply_text(tr("findanime.no_results_found"))
-    await wait.delete()
+    try:
+        results = await search_image(url2)
+        top_result = get_top_result(results["results"])
+        if top_result:
+            await message.reply_text(tr("findanime.top_result", url=top_result["url"]))
+        else:
+            await message.reply_text(tr("findanime.no_results_found"))
+    finally:
+        with suppress(RPCError):
+            await wait.delete()

@@ -51,6 +51,10 @@ def cb(verb: str, pid: str = "", arg: str = "") -> str:
     return f"pl:{verb}:{pid}:{arg}"
 
 
+def _button(text, verb, pid="", arg="", *, style=ButtonStyle.DEFAULT):
+    return InlineKeyboardButton(text, callback_data=cb(verb, pid, arg), style=style)
+
+
 def parse_cb(data: str) -> tuple[str, str, str]:
     """
     Split callback data into (verb, pid, arg)
@@ -72,7 +76,7 @@ def pager_row(
 
     row = []
     if page > 0:
-        row.append(InlineKeyboardButton(G_PREV, callback_data=cb(verb, pid, str(page - 1))))
+        row.append(_button(G_PREV, verb, pid, str(page - 1)))
     else:
         row.append(InlineKeyboardButton(" ", callback_data=NOOP))
 
@@ -84,7 +88,7 @@ def pager_row(
     )
 
     if page < total_pages - 1:
-        row.append(InlineKeyboardButton(G_NEXT, callback_data=cb(verb, pid, str(page + 1))))
+        row.append(_button(G_NEXT, verb, pid, str(page + 1)))
     else:
         row.append(InlineKeyboardButton(" ", callback_data=NOOP))
 
@@ -112,59 +116,41 @@ def render_root(
 
     rows = [
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.new_playlist", g_add=G_ADD),
-                callback_data=cb("newprompt"),
-                style=ButtonStyle.SUCCESS,
-            ),
-            InlineKeyboardButton(
-                tr("playlist.ui.liked_songs", g_liked=G_LIKED),
-                callback_data=cb("liked"),
-                style=ButtonStyle.PRIMARY,
+            _button(
+                tr("playlist.ui.new_playlist", g_add=G_ADD), "newprompt", style=ButtonStyle.PRIMARY
             ),
         ],
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.library", g_library=G_LIBRARY),
-                callback_data=cb("lib", "", "0"),
-            ),
-            InlineKeyboardButton(
-                tr("playlist.ui.saved", g_save=G_SAVE), callback_data=cb("saved", "", "0")
-            ),
+            _button(tr("playlist.ui.library", g_library=G_LIBRARY), "lib", "", "0"),
+            _button(tr("playlist.ui.liked_songs", g_liked=G_LIKED), "liked"),
         ],
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.browse_all_render_root", g_browse=G_BROWSE),
-                callback_data=cb("browse", "", "0"),
-                style=ButtonStyle.PRIMARY,
-            ),
-            InlineKeyboardButton(
-                tr("playlist.ui.trending", g_trend=G_TREND),
-                callback_data=cb("trend", "", "0"),
-            ),
+            _button(tr("playlist.ui.browse_all_render_root", g_browse=G_BROWSE), "browse", "", "0"),
+            _button(tr("playlist.ui.search", g_search=G_SEARCH), "searchprompt"),
         ],
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.search", g_search=G_SEARCH), callback_data=cb("searchprompt")
-            ),
+            _button(tr("playlist.ui.saved", g_save=G_SAVE), "saved", "", "0"),
+            _button(tr("playlist.ui.trending", g_trend=G_TREND), "trend", "", "0"),
         ],
     ]
     if in_group:
         rows.append(
             [
-                InlineKeyboardButton(
+                _button(
                     tr(
                         "playlist.ui.group_playlists_render_root",
                         mode_glyph=MODE_GLYPH[db.ACCESS_SERVER],
                     ),
-                    callback_data=cb("server", "", "0"),
+                    "server",
+                    "",
+                    "0",
                 ),
             ]
         )
     return text, InlineKeyboardMarkup(rows)
 
 
-def _list_rows(playlists: list[dict], show_owner: bool = False) -> list[list[InlineKeyboardButton]]:
+def _list_rows(playlists: list[dict]) -> list[list[InlineKeyboardButton]]:
     rows = []
     for pl in playlists:
         glyph = MODE_GLYPH.get(pl.get("access_mode"), "")
@@ -175,7 +161,7 @@ def _list_rows(playlists: list[dict], show_owner: bool = False) -> list[list[Inl
         if len(title) > 24:
             title = title[:23] + "…"
         label = f"{glyph} {title} · {count}"
-        rows.append([InlineKeyboardButton(label, callback_data=cb("view", pl["playlist_id"]))])
+        rows.append([_button(label, "view", pl["playlist_id"])])
     return rows
 
 
@@ -207,12 +193,8 @@ def render_library(
         rows.append(pager)
     rows.append(
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.new", g_add=G_ADD),
-                callback_data=cb("newprompt"),
-                style=ButtonStyle.SUCCESS,
-            ),
-            InlineKeyboardButton(tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("root")),
+            _button(tr("playlist.ui.new", g_add=G_ADD), "newprompt", style=ButtonStyle.SUCCESS),
+            _back_button(cb("root")),
         ]
     )
     return text, InlineKeyboardMarkup(rows)
@@ -248,13 +230,13 @@ def render_discovery(
         text = f"{header}\n\n{empty}"
         rows = [
             [
-                InlineKeyboardButton(
+                _button(
                     tr("playlist.ui.new_playlist", g_add=G_ADD),
-                    callback_data=cb("newprompt"),
+                    "newprompt",
                     style=ButtonStyle.SUCCESS,
                 ),
             ],
-            [InlineKeyboardButton(tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("root"))],
+            [_back_button(cb("root"))],
         ]
         return text, InlineKeyboardMarkup(rows)
 
@@ -274,21 +256,19 @@ def render_discovery(
             )
         )
 
-    rows = _list_rows(playlists, show_owner=True)
+    rows = _list_rows(playlists)
 
     has_next = len(playlists) >= PAGE_SIZE
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton(G_PREV, callback_data=cb(kind, "", f"{page - 1}|{query}")))
+        nav.append(_button(G_PREV, kind, "", f"{page - 1}|{query}"))
     nav.append(InlineKeyboardButton(tr("admin.dare_dare", dare=page + 1), callback_data=NOOP))
     if has_next:
-        nav.append(InlineKeyboardButton(G_NEXT, callback_data=cb(kind, "", f"{page + 1}|{query}")))
+        nav.append(_button(G_NEXT, kind, "", f"{page + 1}|{query}"))
     if len(nav) > 1:
         rows.append(nav)
 
-    rows.append(
-        [InlineKeyboardButton(tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("root"))]
-    )
+    rows.append([_back_button(cb("root"))])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
@@ -302,11 +282,11 @@ async def render_playlist_view(
     is_owner = pl.get("owner_id") == user_id
     can_edit = is_owner or user_id in pl.get("editors", [])
 
-    songs, liked, saved = await asyncio.gather(
+    songs, edges = await asyncio.gather(
         db.get_songs(pid, skip=page * SONG_PAGE_SIZE, limit=SONG_PAGE_SIZE),
-        db.has_edge(pid, user_id, "like"),
-        db.has_edge(pid, user_id, "save"),
+        db.get_viewer_edges(pid, user_id),
     )
+    liked, saved = "like" in edges, "save" in edges
 
     caption = build_playlist_caption(pl)
 
@@ -327,38 +307,32 @@ async def render_playlist_view(
 
     rows.append(
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.play", g_play=G_PLAY),
-                callback_data=cb("play", pid),
-                style=ButtonStyle.SUCCESS,
-            ),
-            InlineKeyboardButton(
-                tr("playlist.ui.queue", g_queue=G_QUEUE), callback_data=cb("enqueue", pid)
-            ),
+            _button(tr("playlist.ui.play", g_play=G_PLAY), "play", pid, style=ButtonStyle.SUCCESS),
+            _button(tr("playlist.ui.queue", g_queue=G_QUEUE), "enqueue", pid),
         ]
     )
 
     rows.append(
         [
-            InlineKeyboardButton(
+            _button(
                 tr(
                     "playlist.ui.render_playlist_view_g_liked_likes",
                     g_liked=G_LIKED if liked else G_LIKE,
                     likes=pl.get("likes", 0),
                 ),
-                callback_data=cb("like", pid),
+                "like",
+                pid,
             ),
-            InlineKeyboardButton(
+            _button(
                 tr(
                     "playlist.ui.render_playlist_view_g_liked_likes",
                     g_liked=G_SAVE,
                     likes="Saved" if saved else "Save",
                 ),
-                callback_data=cb("save", pid),
+                "save",
+                pid,
             ),
-            InlineKeyboardButton(
-                tr("playlist.ui.copy", g_fork=G_FORK), callback_data=cb("fork", pid)
-            ),
+            _button(tr("playlist.ui.copy", g_fork=G_FORK), "fork", pid),
         ]
     )
 
@@ -369,29 +343,19 @@ async def render_playlist_view(
     if can_edit:
         rows.append(
             [
-                InlineKeyboardButton(
-                    tr("playlist.ui.add", g_add=G_ADD), callback_data=cb("addprompt", pid)
-                ),
-                InlineKeyboardButton(
-                    tr("playlist.ui.manage", g_edit=G_EDIT), callback_data=cb("manage", pid)
-                ),
+                _button(tr("playlist.ui.add", g_add=G_ADD), "addprompt", pid),
+                _button(tr("playlist.ui.manage", g_edit=G_EDIT), "manage", pid),
             ]
         )
 
     # Share stays visible for everyone, it's the whole point of a social playlist
     rows.append(
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.share", g_share=G_SHARE), callback_data=cb("share", pid)
-            ),
-            InlineKeyboardButton(
-                tr("playlist.ui.more", g_more=G_MORE), callback_data=cb("more", pid)
-            ),
+            _button(tr("playlist.ui.share", g_share=G_SHARE), "share", pid),
+            _button(tr("playlist.ui.more", g_more=G_MORE), "more", pid),
         ]
     )
-    rows.append(
-        [InlineKeyboardButton(tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("root"))]
-    )
+    rows.append([_back_button(cb("root"))])
 
     return text, InlineKeyboardMarkup(rows)
 
@@ -413,44 +377,31 @@ def render_more(pl: dict, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
     rows = [
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.stats", g_stats=G_STATS), callback_data=cb("stats", pid)
-            ),
-            InlineKeyboardButton(
-                tr("playlist.ui.activity", g_feed=G_FEED), callback_data=cb("feed", pid)
-            ),
+            _button(tr("playlist.ui.stats", g_stats=G_STATS), "stats", pid),
+            _button(tr("playlist.ui.activity", g_feed=G_FEED), "feed", pid),
         ],
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.lineage", g_lineage=G_LINEAGE), callback_data=cb("lineage", pid)
-            ),
-            InlineKeyboardButton(
-                tr("playlist.ui.export", g_export=G_EXPORT), callback_data=cb("export", pid)
-            ),
+            _button(tr("playlist.ui.lineage", g_lineage=G_LINEAGE), "lineage", pid),
+            _button(tr("playlist.ui.export", g_export=G_EXPORT), "export", pid),
         ],
         [
-            InlineKeyboardButton(tr("playlist.ui.qr_code", g_qr=G_QR), callback_data=cb("qr", pid)),
+            _button(tr("playlist.ui.qr_code", g_qr=G_QR), "qr", pid),
         ],
     ]
 
     if not is_owner:
         rows.append(
             [
-                InlineKeyboardButton(
+                _button(
                     tr("playlist.ui.report", g_report=G_REPORT),
-                    callback_data=cb("report", pid),
+                    "report",
+                    pid,
                     style=ButtonStyle.DANGER,
                 )
             ]
         )
 
-    rows.append(
-        [
-            InlineKeyboardButton(
-                tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("view", pid, "0")
-            )
-        ]
-    )
+    rows.append([_back_button(cb("view", pid, "0"))])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -472,54 +423,34 @@ def render_manage(pl: dict, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
     rows = [
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.rename", g_edit=G_EDIT), callback_data=cb("rename", pid)
-            ),
-            InlineKeyboardButton(
-                tr("playlist.ui.description", g_edit=G_EDIT), callback_data=cb("redesc", pid)
-            ),
+            _button(tr("playlist.ui.rename", g_edit=G_EDIT), "rename", pid),
+            _button(tr("playlist.ui.description", g_edit=G_EDIT), "redesc", pid),
         ],
         [
-            InlineKeyboardButton(
-                tr("playlist.ui.reorder", g_queue=G_QUEUE),
-                callback_data=cb("reorder", pid, "0"),
-            ),
-            InlineKeyboardButton(
-                tr("playlist.ui.remove_song", g_delete=G_DELETE),
-                callback_data=cb("rmsong", pid, "0"),
-            ),
+            _button(tr("playlist.ui.reorder", g_queue=G_QUEUE), "reorder", pid, "0"),
+            _button(tr("playlist.ui.remove_song", g_delete=G_DELETE), "rmsong", pid, "0"),
         ],
     ]
 
     if is_owner:
         rows.append(
             [
-                InlineKeyboardButton(
-                    tr("playlist.ui.access", mode=MODE_GLYPH.get(mode, "")),
-                    callback_data=cb("access", pid),
-                ),
-                InlineKeyboardButton(
-                    tr("playlist.ui.editors", g_add=G_ADD), callback_data=cb("editors", pid)
-                ),
+                _button(tr("playlist.ui.access", mode=MODE_GLYPH.get(mode, "")), "access", pid),
+                _button(tr("playlist.ui.editors", g_add=G_ADD), "editors", pid),
             ]
         )
         rows.append(
             [
-                InlineKeyboardButton(
+                _button(
                     tr("playlist.ui.delete_playlist", g_delete=G_DELETE),
-                    callback_data=cb("delprompt", pid),
+                    "delprompt",
+                    pid,
                     style=ButtonStyle.DANGER,
                 )
             ]
         )
 
-    rows.append(
-        [
-            InlineKeyboardButton(
-                tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("view", pid, "0")
-            )
-        ]
-    )
+    rows.append([_back_button(cb("view", pid, "0"))])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -542,24 +473,20 @@ def render_access(pl: dict) -> tuple[str, InlineKeyboardMarkup]:
         marker = "•" if mode == current else " "
         rows.append(
             [
-                InlineKeyboardButton(
+                _button(
                     tr(
                         "playlist.ui.render_access_marker_mode_glyph_mode_label",
                         marker=marker,
                         mode_glyph=MODE_GLYPH[mode],
                         mode_label=MODE_LABEL[mode],
                     ),
-                    callback_data=cb("setaccess", pid, mode),
+                    "setaccess",
+                    pid,
+                    mode,
                 )
             ]
         )
-    rows.append(
-        [
-            InlineKeyboardButton(
-                tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("manage", pid)
-            )
-        ]
-    )
+    rows.append([_back_button(cb("manage", pid))])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -578,16 +505,10 @@ def render_duplicate_prompt(
     markup = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
-                    tr("playlist.ui.replace"),
-                    callback_data=cb("dupreplace", pid, token),
-                    style=ButtonStyle.PRIMARY,
+                _button(
+                    tr("playlist.ui.replace"), "dupreplace", pid, token, style=ButtonStyle.PRIMARY
                 ),
-                InlineKeyboardButton(
-                    tr("playlist.ui.skip"),
-                    callback_data=cb("dupskip", pid, token),
-                    style=ButtonStyle.DEFAULT,
-                ),
+                _button(tr("playlist.ui.skip"), "dupskip", pid, token, style=ButtonStyle.DEFAULT),
             ]
         ]
     )
@@ -605,12 +526,13 @@ def render_delete_confirm(pl: dict) -> tuple[str, InlineKeyboardMarkup]:
     markup = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
+                _button(
                     tr("playlist.ui.delete", g_delete=G_DELETE),
-                    callback_data=cb("delete", pid),
+                    "delete",
+                    pid,
                     style=ButtonStyle.DANGER,
                 ),
-                InlineKeyboardButton(tr("buttons.cancel"), callback_data=cb("manage", pid)),
+                _button(tr("buttons.cancel"), "manage", pid),
             ]
         ]
     )
@@ -645,29 +567,22 @@ def render_share(pl: dict, link: str) -> tuple[str, InlineKeyboardMarkup]:
         [InlineKeyboardButton(tr("playlist.ui.open_link", g_share=G_SHARE), url=link)],
     ]
     if mode in (db.ACCESS_PRIVATE, db.ACCESS_SERVER):
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    tr("playlist.ui.change_access", g_edit=G_EDIT),
-                    callback_data=cb("access", pid),
-                )
-            ]
-        )
+        rows.append([_button(tr("playlist.ui.change_access", g_edit=G_EDIT), "access", pid)])
     rows.append(
         [
-            InlineKeyboardButton(tr("playlist.ui.qr_code", g_qr=G_QR), callback_data=cb("qr", pid)),
-            InlineKeyboardButton(
-                tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("view", pid, "0")
-            ),
+            _button(tr("playlist.ui.qr_code", g_qr=G_QR), "qr", pid),
+            _back_button(cb("view", pid, "0")),
         ]
     )
     return text, InlineKeyboardMarkup(rows)
 
 
+def _back_button(callback_data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(tr("playlist.ui.back", g_back=G_BACK), callback_data=callback_data)
+
+
 def back_row(pid: str) -> list[InlineKeyboardButton]:
-    return [
-        InlineKeyboardButton(tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("more", pid))
-    ]
+    return [_back_button(cb("more", pid))]
 
 
 def simple_view(text: str, pid: str) -> tuple[str, InlineKeyboardMarkup]:
@@ -704,29 +619,22 @@ def render_song_picker(
     if not songs:
         return (
             tr("playlist.ui.playlist_empty", glyph=glyph, heading=heading, title=title),
-            InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            tr("playlist.ui.back", g_back=G_BACK),
-                            callback_data=cb("manage", pl["playlist_id"]),
-                        )
-                    ]
-                ]
-            ),
+            InlineKeyboardMarkup([[_back_button(cb("manage", pl["playlist_id"]))]]),
         )
 
     pid = pl["playlist_id"]
     rows = [
         [
-            InlineKeyboardButton(
+            _button(
                 tr(
                     "playlist.ui.render_song_picker_glyph_position_title",
                     glyph=glyph,
                     position=s.get("position"),
                     title=(s.get("title") or "")[:28],
                 ),
-                callback_data=cb(mode, pid, f"{prefix}{s.get('position')}"),
+                mode,
+                pid,
+                f"{prefix}{s.get('position')}",
             )
         ]
         for s in songs
@@ -735,13 +643,7 @@ def render_song_picker(
     pager = pager_row(mode, page, _total_pages(pl.get("song_count", 0), SONG_PAGE_SIZE), pid)
     if pager:
         rows.append(pager)
-    rows.append(
-        [
-            InlineKeyboardButton(
-                tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("manage", pid)
-            )
-        ]
-    )
+    rows.append([_back_button(cb("manage", pid))])
 
     return f"**{glyph} {heading} — {title}**\n\n{hint}", InlineKeyboardMarkup(rows)
 
@@ -766,31 +668,21 @@ def render_editors(pl: dict, names: dict[int, str]) -> tuple[str, InlineKeyboard
 
     rows = [
         [
-            InlineKeyboardButton(
+            _button(
                 tr(
                     "playlist.ui.render_playlist_view_g_liked_likes",
                     g_liked=G_DELETE,
                     likes=names.get(uid, str(uid)),
                 ),
-                callback_data=cb("editors", pid, f"r{uid}"),
+                "editors",
+                pid,
+                f"r{uid}",
             )
         ]
         for uid in editors
     ]
-    rows.append(
-        [
-            InlineKeyboardButton(
-                tr("playlist.ui.add_editor", g_add=G_ADD), callback_data=cb("addeditor", pid)
-            )
-        ]
-    )
-    rows.append(
-        [
-            InlineKeyboardButton(
-                tr("playlist.ui.back", g_back=G_BACK), callback_data=cb("manage", pid)
-            )
-        ]
-    )
+    rows.append([_button(tr("playlist.ui.add_editor", g_add=G_ADD), "addeditor", pid)])
+    rows.append([_back_button(cb("manage", pid))])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -802,10 +694,7 @@ def render_export_picker(pl: dict) -> tuple[str, InlineKeyboardMarkup]:
         title=pl.get("title", "Untitled"),
     )
     rows = [
-        [
-            InlineKeyboardButton(fmt.upper(), callback_data=cb("export", pid, fmt))
-            for fmt in EXPORT_FORMATS
-        ],
+        [_button(fmt.upper(), "export", pid, fmt) for fmt in EXPORT_FORMATS],
         back_row(pid),
     ]
     return text, InlineKeyboardMarkup(rows)

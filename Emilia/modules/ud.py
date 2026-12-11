@@ -49,11 +49,11 @@ async def ud_command(client, message):
 
 @command("define", disable=True)
 async def define_command(client, message):
-    user_input = (message.text or "").split(None, 1)[1]
-
-    if not user_input:
+    args = (message.text or "").split(maxsplit=1)
+    if len(args) < 2:
         return await reply_usage(message)
 
+    user_input = args[1]
     url = f"https://api.dictionaryapi.dev/api/v2/entries/en/{user_input}"
     response = await get(url)
 

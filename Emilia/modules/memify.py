@@ -114,7 +114,7 @@ def drawText(image_path, text):
     with Image.open(image_path) as img:
         i_width, i_height = img.size
         fnt = str(Path(Config.FONT_DIRECTORY) / "DejaVuSans-Bold.ttf")
-        m_font = ImageFont.truetype(fnt, int((70 / 640) * i_width))
+        m_font = ImageFont.truetype(fnt, max(1, int((70 / 640) * i_width)))
 
         if ";" in text:
             upper_text, lower_text = text.split(";", 1)

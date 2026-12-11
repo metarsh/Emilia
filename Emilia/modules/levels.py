@@ -69,7 +69,6 @@ def get_progress_bar(current, total, length=10):
 
 
 # Settings and display names are cached; XP commits directly to MongoDB.
-_level_cache = SimpleCache(default_ttl=120, namespace="levels_settings_v2")  # per-chat toggle
 _name_cache = SimpleCache(default_ttl=300, namespace="levels_name")  # per-user first_name
 
 
@@ -78,7 +77,7 @@ def _is_group(message) -> bool:
 
 
 async def _get_level_settings(chat_id):
-    return await _level_cache.get_or_load(
+    return await levels_db.level_settings_cache.get_or_load(
         f"lvl:{chat_id}", lambda: level.find_one({"chat_id": chat_id}, {"_id": 0})
     )
 
@@ -236,7 +235,7 @@ async def levelset_handler(client, message):
             await atomic_upsert(
                 level, {"chat_id": message.chat.id}, {"$set": {"event_multiplier": mult}}
             )
-            await _level_cache.delete(f"lvl:{message.chat.id}")
+            await levels_db.level_settings_cache.delete(f"lvl:{message.chat.id}")
             await message.reply_text(tr("levels.event_multiplier_group_set_x", mult=mult))
         except ValueError:
             await message.reply_text(tr("levels.invalid_number"))
@@ -362,18 +361,21 @@ async def gleaderboard(client, query):
     await query.edit_message_text(gae)
 
 
-@command("daily", chat_scope="group")
-async def _daily(client, message):
-    if not await _get_level_on(message.chat.id):
+async def _claim_reward(message, *, weekly):
+    chat_id = message.chat.id
+    if not await _get_level_on(chat_id):
         return await message.reply_text(tr("levels.disabled"))
-    try:
-        stats = await get_user_stats(message.from_user.id, message.chat.id)
-    except KeyError:
-        stats = None
-    if not stats:
-        return await message.reply_text(tr("levels.use_register_to_register_yourself_in_bot"))
-    updated = await levels_db.claim_daily(message.from_user.id, message.chat.id)
+    user_id = message.from_user.id
+    claim = levels_db.claim_weekly if weekly else levels_db.claim_daily
+    updated = await claim(user_id, chat_id)
     if updated:
+        if weekly:
+            return await message.reply_text(
+                tr(
+                    "levels.successfully_claimed_weekly_500_points_current_points",
+                    points=updated["points"],
+                )
+            )
         streak = updated["streak"]
         bonus = min(streak * 10, 100)
         return await message.reply_text(
@@ -385,41 +387,27 @@ async def _daily(client, message):
                 points=updated["points"],
             )
         )
-    current = await get_user_stats(message.from_user.id, message.chat.id) or stats
-    remaining = max(0, 86400 - (time.time() - current.get("last_date", 0)))
-    await message.reply_text(
-        tr("levels.you_can_claim_your_daily_points_in", remaining=get_time(remaining))
+
+    field, days, reply = (
+        ("last_collection_weekly", 7, "levels.you_can_claim_your_weekly_500_points")
+        if weekly
+        else ("last_date", 1, "levels.you_can_claim_your_daily_points_in")
     )
+    current = await users_collection.find_one({"user_id": user_id, "chat_id": chat_id}, {field: 1})
+    if current is None:
+        return await message.reply_text(tr("levels.use_register_to_register_yourself_in_bot"))
+    remaining = max(0, days * 86400 - (time.time() - current.get(field, 0)))
+    await message.reply_text(tr(reply, remaining=get_time(remaining)))
+
+
+@command("daily", chat_scope="group")
+async def _daily(client, message):
+    return await _claim_reward(message, weekly=False)
 
 
 @command("weekly", chat_scope="group")
 async def _weekly(client, message):
-    if not await _get_level_on(message.chat.id):
-        return await message.reply_text(tr("levels.disabled"))
-    try:
-        stats = await get_user_stats(message.from_user.id, message.chat.id)
-    except KeyError:
-        stats = None
-    if not stats:
-        return await message.reply_text(tr("levels.use_register_to_register_yourself_in_bot"))
-    updated = await levels_db.claim_weekly(message.from_user.id, message.chat.id)
-    if updated:
-        return await message.reply_text(
-            tr(
-                "levels.successfully_claimed_weekly_500_points_current_points",
-                points=updated["points"],
-            )
-        )
-    current = (
-        await users_collection.find_one(
-            {"user_id": message.from_user.id, "chat_id": message.chat.id}
-        )
-        or {}
-    )
-    remaining = max(0, 7 * 86400 - (time.time() - current.get("last_collection_weekly", 0)))
-    await message.reply_text(
-        tr("levels.you_can_claim_your_weekly_500_points", remaining=get_time(remaining))
-    )
+    return await _claim_reward(message, weekly=True)
 
 
 @command("rank", chat_scope="group")
@@ -598,7 +586,7 @@ async def levelonoff(client, message):
                 {"chat_id": message.chat.id},
                 {"$set": {"chat_id": message.chat.id}, "$unset": {"disabled": ""}},
             )
-            await _level_cache.delete(key)
+            await levels_db.level_settings_cache.delete(key)
             await message.reply_text(tr("levels.level_system_enabled"))
             return "LEVEL_ON", None, None
         elif check[1] in OFF_ARG:
@@ -609,7 +597,7 @@ async def levelonoff(client, message):
                 )
             # Instead of deleting, just mark as disabled
             await atomic_upsert(level, {"chat_id": message.chat.id}, {"$set": {"disabled": True}})
-            await _level_cache.delete(key)
+            await levels_db.level_settings_cache.delete(key)
             await message.reply_text(tr("levels.level_system_disabled"))
             return "LEVEL_OFF", None, None
         else:

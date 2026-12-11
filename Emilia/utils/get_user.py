@@ -117,8 +117,17 @@ async def resolve_peer_target(
 
 
 async def resolve_target(
-    message: Message, *, allow_chats: bool = False, default_to_sender: bool = False
+    message: Message,
+    *,
+    allow_chats: bool = False,
+    default_to_sender: bool = False,
+    reply_only: bool = False,
 ) -> tuple[User | Chat | None, str | None]:
+    if reply_only:
+        target = reply_target(message)
+        arguments = (message.text or message.caption or "").split(None, 1)
+        reason = arguments[1].strip() if len(arguments) == 2 else None
+        return await resolve_peer_target(message._client, target, allow_chats=allow_chats), reason
     parsed = target_arguments(message)
     target = parsed.target
     if default_to_sender and not parsed.explicit and message.reply_to_message is None:
@@ -132,10 +141,6 @@ async def get_user_id(message):
     if user is None:
         await reply_usage(message)
     return user
-
-
-def get_text(message):
-    return target_arguments(message).remainder
 
 
 def mention_html(peer_id: int | None, name: str, *, client) -> str:

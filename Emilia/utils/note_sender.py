@@ -15,7 +15,7 @@ from Emilia.utils.chat_context import (
     restore_context,
 )
 from Emilia.utils.errors import telegram_error_text
-from Emilia.utils.message_content import prefix_content, replace_content, text_value
+from Emilia.utils.message_content import FormattedText, prefix_content, replace_content, text_value
 from Emilia.utils.note_format import NoteFillings
 from Emilia.utils.note_permissions import (
     preview_text_replace,
@@ -25,7 +25,9 @@ from Emilia.utils.note_permissions import (
 from Emilia.utils.saved_message import rules_markup, send_saved_message
 
 
-async def SendNoteMessage(client, message: Message, note_name: str, from_chat_id: int):
+async def SendNoteMessage(
+    client, message: Message, note_name: str, from_chat_id: int, *, note=None
+):
     connected = connected_chat_id(message)
     source_chat_id = effective_chat_id(message)
     if from_chat_id is not None:
@@ -35,7 +37,11 @@ async def SendNoteMessage(client, message: Message, note_name: str, from_chat_id
     reply_id = (
         message.id if private or not message.reply_to_message else message.reply_to_message.id
     )
-    content, text, data_type = await GetNote(source_chat_id, note_name)
+    if from_chat_id is not None or note is None:
+        note = await GetNote(source_chat_id, note_name)
+    if note is None:
+        return await message.reply(tr("get_note.note_not_found"))
+    content, text, data_type = note
     _, allow = await privateNote_and_admin_checker(message, text, chat_id=source_chat_id)
     if not allow:
         return
@@ -49,7 +55,7 @@ async def SendNoteMessage(client, message: Message, note_name: str, from_chat_id
     if not buttons and "{rules}" in text_value(text):
         text = replace_content(text, "{rules}", "")
         markup = rules_markup(client, source_chat_id)
-    text = text if text_value(text).strip() else note_name
+    text = text if text_value(text).strip() else FormattedText(note_name)
     return await send_saved_message(
         client,
         chat_id,
@@ -62,12 +68,12 @@ async def SendNoteMessage(client, message: Message, note_name: str, from_chat_id
     )
 
 
-async def exceNoteMessageSender(client, message, note_name, from_chat_id=None):
+async def exceNoteMessageSender(client, message, note_name, from_chat_id=None, *, note=None):
     previous = reset_context(message) if from_chat_id is not None else None
     try:
         if from_chat_id is not None:
             bind_target(message, await client.get_chat(from_chat_id))
-        return await SendNoteMessage(client, message, note_name, from_chat_id)
+        return await SendNoteMessage(client, message, note_name, from_chat_id, note=note)
     except (RPCError, PyMongoError, RedisError, OSError) as exc:
         LOGGER.exception("Note delivery failed for chat %s", message.chat.id)
         await message.reply(telegram_error_text(exc) or tr("notes.delivery_failed"))

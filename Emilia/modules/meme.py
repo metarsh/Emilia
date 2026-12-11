@@ -3,7 +3,7 @@ import random
 from Emilia.custom_filter import command
 from Emilia.utils.http import get
 
-MemesReddit = [
+_MEME_SUBREDDITS = (
     "Animemes",
     "lostpause",
     "LoliMemes",
@@ -17,104 +17,66 @@ MemesReddit = [
     "Hornyjail",
     "wholesomememes",
     "cursedcomments",
-]
+)
+
+
+async def _reply_meme(message, subreddit):
+    response = await get(f"https://meme-api.com/gimme/{subreddit}")
+    response.raise_for_status()
+    meme = response.json()
+    await message.reply_photo(meme["url"], caption=meme["title"])
 
 
 @command("memes", disable=True)
 async def memes(client, message):
-    memereddit = random.choice(MemesReddit)
-    meme_link = f"https://meme-api.com/gimme/{memereddit}"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, random.choice(_MEME_SUBREDDITS))
 
 
 @command("dank", disable=True)
 async def dank(client, message):
-    meme_link = "https://meme-api.com/gimme/dankmemes"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, "dankmemes")
 
 
 @command("lolimeme", disable=True)
 async def lolimeme(client, message):
-    meme_link = "https://meme-api.com/gimme/LoliMemes"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, "LoliMemes")
 
 
 @command("hornyjail", disable=True)
 async def hornyjail(client, message):
-    meme_link = "https://meme-api.com/gimme/Hornyjail"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, "Hornyjail")
 
 
 @command("wmeme", disable=True)
 async def wmeme(client, message):
-    meme_link = "https://meme-api.com/gimme/wholesomememes"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, "wholesomememes")
 
 
 @command("pewds", disable=True)
 async def pewds(client, message):
-    meme_link = "https://meme-api.com/gimme/PewdiepieSubmissions"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, "PewdiepieSubmissions")
 
 
 @command("hmeme", disable=True)
 async def hmeme(client, message):
-    meme_link = "https://meme-api.com/gimme/hornyresistance"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, "hornyresistance")
 
 
 @command("teen", disable=True)
 async def teen(client, message):
-    meme_link = "https://meme-api.com/gimme/teenagers"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, "teenagers")
 
 
 @command("fbi", disable=True)
 async def fbi(client, message):
-    meme_link = "https://meme-api.com/gimme/FBI_Memes"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, "FBI_Memes")
 
 
 @command("shitposting", disable=True)
 async def shitposting(client, message):
-    meme_link = "https://meme-api.com/gimme/shitposting"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, "shitposting")
 
 
 @command("cursed", disable=True)
 async def cursed(client, message):
-    meme_link = "https://meme-api.com/gimme/cursedcomments"
-    q = await get(meme_link)
-    q.raise_for_status()
-    q_json = q.json()
-    await message.reply_photo(q_json["url"], caption=q_json["title"])
+    await _reply_meme(message, "cursedcomments")

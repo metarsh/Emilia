@@ -1,10 +1,7 @@
-from pyrogram.errors import BadRequest
-from pyrogram.types import ChatPermissions
-
 from Emilia.custom_filter import command
-from Emilia.database.locks import lock_db
 from Emilia.locales import tr
-from Emilia.modules.locks import lock_map
+from Emilia.modules.locks.lock_map import LocksMap
+from Emilia.services.chat_permissions import update_group_locks
 from Emilia.utils.chat_context import effective_chat_id
 from Emilia.utils.chat_status import check_bot, check_user
 from Emilia.utils.decorators import anonadmin_checker
@@ -13,52 +10,41 @@ from Emilia.utils.decorators import anonadmin_checker
 @command("lock", chat_scope="group", allow_connected=True)
 @anonadmin_checker
 async def lock(client, message):
-    chat_id = effective_chat_id(message)
+    return await change_locks(client, message, enabled=True)
 
-    if not await check_bot(message, privileges=["can_delete_messages", "can_restrict_members"]):
+
+async def change_locks(client, message, *, enabled):
+    action = "lock" if enabled else "unlock"
+    args = list(dict.fromkeys(message.command[1:]))
+    actor_rights = (
+        ["can_change_info", "can_restrict_members"] if "all" in args else "can_change_info"
+    )
+    if not await check_user(message, privileges=actor_rights):
+        return
+    if not args:
+        return await message.reply(tr(f"{action}.you_haven_t_specified_a_type_to"))
+    unknown = [name for name in args if name not in LocksMap.__members__]
+    if unknown:
+        text = tr(f"{action}.unknown_{action}_types")
+        return await message.reply(
+            text + "".join(f"• {name}\n" for name in unknown) + tr("lock.check_locktypes")
+        )
+
+    if enabled and args != ["all"]:
+        rights = ["can_delete_messages", "can_restrict_members"]
+    else:
+        rights = ["can_restrict_members"] if "all" in args else []
+    if rights and not await check_bot(message, privileges=rights):
         return
 
-    if not await check_user(message, privileges="can_change_info"):
-        return
-
-    if not (len(message.text.split()) >= 2):
-        return await message.reply(tr("lock.you_haven_t_specified_a_type_to"))
-
-    LOCKS_LIST = lock_map.LocksMap.list()
-
-    lock_args = message.text.split()[1:]
-
-    LOCK_ITMES = []
-    INCORRECT_ITEMS = []
-
-    for lock in lock_args:
-        if lock not in LOCKS_LIST:
-            INCORRECT_ITEMS.append(lock)
-        else:
-            LOCK_ITMES.append(lock)
-
-    if len(INCORRECT_ITEMS) != 0:
-        text = tr("lock.unknown_lock_types")
-        for item in INCORRECT_ITEMS:
-            text += f"• {item}\n"
-        text += tr("lock.check_locktypes")
-        return await message.reply(text)
-
-    for item in LOCK_ITMES:
-        lock_value = lock_map.LocksMap[item].value
-        await lock_db(chat_id, lock_value)
-
-    text = "Locked:\n"
-    for lock_arg in LOCK_ITMES:
-        if len(LOCK_ITMES) != 1:
-            text += f"• `{lock_arg}`\n"
-        else:
-            text = f"Locked `{lock_arg}`."
-
-    if "all" in LOCK_ITMES:
-        try:
-            await client.set_chat_permissions(chat_id, ChatPermissions())
-        except BadRequest:
-            return await message.reply(tr("lock.non_admins_already_can_t_send_messages"))
-
-    await message.reply(text)
+    items = [LocksMap[name].value for name in args]
+    changed = await update_group_locks(client, effective_chat_id(message), items, enabled=enabled)
+    if not changed:
+        args.remove("all")
+        await message.reply(tr("unlock.all_items_are_already_unlocked"))
+        if not args:
+            return
+    label = "Locked" if enabled else "Unlocked"
+    if len(args) == 1:
+        return await message.reply(f"{label} `{args[0]}`.")
+    return await message.reply(f"{label}:\n" + "".join(f"• `{name}`\n" for name in args))

@@ -3,6 +3,7 @@ apscheduler==3.11.3
 cairosvg==2.9.1
 captcha==0.7.1
 emoji==2.16.0
+filelock==4.3.2
 groq==1.7.0
 gtts==2.5.4
 # Later Hub releases require a Click version incompatible with gTTS.
@@ -11,7 +12,6 @@ kurigram==2.2.26
 lottie==0.7.2
 numpy==2.5.4
 onnxruntime==1.31.1
-orjson==3.13.0
 pillow==13.0.0
 psutil==7.2.2
 py-tgcalls==3.0.0

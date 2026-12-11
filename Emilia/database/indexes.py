@@ -20,6 +20,15 @@ INDEXES = (
     IndexSpec("chatlevels", (("chat_id", 1), ("user_id", 1)), "uniq_chat_user", {"unique": True}),
     IndexSpec("users", (("user_id", 1),), "user_id_1", {"unique": True}),
     IndexSpec("chats", (("chat_id", 1),), "chat_id_1", {"unique": True}),
+    IndexSpec("users", (("bot_ids", 1), ("user_id", 1)), "bot_recipients", {}),
+    IndexSpec("chats", (("bot_ids", 1), ("chat_id", 1)), "bot_recipients", {}),
+    IndexSpec(
+        "telegram_jobs",
+        (("bot_id", 1), ("status", 1), ("ready_at", 1), ("_id", 1)),
+        "job_admission",
+        {},
+    ),
+    IndexSpec("telegram_jobs", (("expires_at", 1),), "expires_at_1", {"expireAfterSeconds": 0}),
     IndexSpec("locks", (("chat_id", 1),), "chat_id_1", {"unique": True}),
     IndexSpec("blocklists", (("chat_id", 1),), "chat_id_1", {"unique": True}),
     IndexSpec("notes", (("chat_id", 1),), "chat_id_1", {"unique": True}),
@@ -50,6 +59,11 @@ INDEXES = (
     IndexSpec("connection", (("user_id", 1),), "user_id_1", {"unique": True}),
     IndexSpec("user_info", (("user_id", 1),), "user_id_1", {"unique": True}),
     IndexSpec("nightmode", (("chat_id", 1),), "chat_id_1", {"unique": True}),
+    IndexSpec("nightmode", (("restore_after", 1),), "restore_due", {"sparse": True}),
+    IndexSpec("workflow_claims", (("expires_at", 1),), "expires_at_1", {"expireAfterSeconds": 0}),
+    IndexSpec(
+        "scheduled_deliveries", (("expires_at", 1),), "expires_at_1", {"expireAfterSeconds": 0}
+    ),
     IndexSpec(
         "feds",
         (("fed_id", 1),),

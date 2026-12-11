@@ -10,42 +10,54 @@ DEFAUT_WELCOME = tr("welcome.hey_there_welcome_how")
 DEFAUT_GOODBYE = tr("welcome.left_chat")
 
 
+async def _set_greeting(chat_id, kind, content, text, data_type, *, defaults=None):
+    key = f"{kind}_message"
+    update = {
+        "$set": {f"{key}.content": content, f"{key}.text": text, f"{key}.data_type": data_type}
+    }
+    if defaults is not None:
+        update["$setOnInsert"] = defaults
+    await atomic_upsert(welcome, {"chat_id": chat_id}, update)
+
+
+async def _unset_greeting(chat_id, kind):
+    fields = dict.fromkeys(
+        (f"{kind}_message.{field}" for field in ("content", "text", "data_type")), 1
+    )
+    await welcome.update_one({"chat_id": chat_id}, {"$unset": fields})
+
+
+async def _get_greeting(chat_id, kind):
+    field = f"{kind}_message"
+    doc = await welcome.find_one({"chat_id": chat_id}, {"_id": 0, field: 1})
+    greeting = (doc or {}).get(field)
+    if greeting and "text" in greeting:
+        return greeting.get("content"), greeting.get("text"), greeting.get("data_type")
+    return None
+
+
+async def _greeting_flag(chat_id, field, default):
+    doc = await welcome.find_one({"chat_id": chat_id}, {"_id": 0, field: 1})
+    return doc.get(field, default) if doc else default
+
+
 async def SetWelcome(chat_id, Content, Text, DataType):
-    await atomic_upsert(
-        welcome,
-        {"chat_id": chat_id},
-        {
-            "$set": {
-                "welcome_message.content": Content,
-                "welcome_message.text": Text,
-                "welcome_message.data_type": DataType,
-            },
-            "$setOnInsert": {"welcome": True, "clean_service": False},
-        },
+    await _set_greeting(
+        chat_id,
+        "welcome",
+        Content,
+        Text,
+        DataType,
+        defaults={"welcome": True, "clean_service": False},
     )
 
 
 async def UnSetWelcome(chat_id):
-    await welcome.update_one(
-        {"chat_id": chat_id},
-        {
-            "$unset": {
-                "welcome_message.content": 1,
-                "welcome_message.text": 1,
-                "welcome_message.data_type": 1,
-            }
-        },
-    )
+    await _unset_greeting(chat_id, "welcome")
 
 
 async def GetWelcome(chat_id):
-    doc = await welcome.find_one(
-        {"chat_id": chat_id},
-        {"_id": 0, "welcome_message": 1},
-    )
-    if doc and doc.get("welcome_message") and "text" in doc["welcome_message"]:
-        wm = doc["welcome_message"]
-        return (wm.get("content"), wm.get("text"), wm.get("data_type"))
+    return await _get_greeting(chat_id, "welcome")
 
 
 async def SetWelcomeMessageOnOff(chat_id, welcome_message):
@@ -53,47 +65,27 @@ async def SetWelcomeMessageOnOff(chat_id, welcome_message):
 
 
 async def GetWelcomemessageOnOff(chat_id) -> bool:
-    doc = await welcome.find_one({"chat_id": chat_id}, {"_id": 0, "welcome": 1})
-    return doc.get("welcome", True) if doc else True
+    return await _greeting_flag(chat_id, "welcome", True)
 
 
-async def isWelcome(chat_id) -> bool:
-    doc = await welcome.find_one({"chat_id": chat_id}, {"_id": 0, "welcome_message.text": 1})
-    return bool(doc and doc.get("welcome_message", {}).get("text"))
+async def get_welcome_and_captcha(chat_id):
+    settings = await welcome.find_one(
+        {"chat_id": chat_id}, {"_id": 0, "welcome": 1, "captcha._captcha": 1}
+    )
+    settings = settings or {}
+    return settings.get("welcome", True), (settings.get("captcha") or {}).get("_captcha") is True
 
 
 async def SetGoodBye(chat_id, Content, Text, DataType):
-    await atomic_upsert(
-        welcome,
-        {"chat_id": chat_id},
-        {
-            "$set": {
-                "goodbye_message.content": Content,
-                "goodbye_message.text": Text,
-                "goodbye_message.data_type": DataType,
-            }
-        },
-    )
+    await _set_greeting(chat_id, "goodbye", Content, Text, DataType)
 
 
 async def UnSetGoodbye(chat_id):
-    await welcome.update_one(
-        {"chat_id": chat_id},
-        {
-            "$unset": {
-                "goodbye_message.content": 1,
-                "goodbye_message.text": 1,
-                "goodbye_message.data_type": 1,
-            }
-        },
-    )
+    await _unset_greeting(chat_id, "goodbye")
 
 
 async def GetGoobye(chat_id):
-    doc = await welcome.find_one({"chat_id": chat_id}, {"_id": 0, "goodbye_message": 1})
-    if doc and doc.get("goodbye_message") and "text" in doc["goodbye_message"]:
-        gm = doc["goodbye_message"]
-        return (gm.get("content"), gm.get("text"), gm.get("data_type"))
+    return await _get_greeting(chat_id, "goodbye")
 
 
 async def SetGoodbyeMessageOnOff(chat_id, goodbye_message):
@@ -101,13 +93,7 @@ async def SetGoodbyeMessageOnOff(chat_id, goodbye_message):
 
 
 async def GetGoodbyemessageOnOff(chat_id) -> bool:
-    doc = await welcome.find_one({"chat_id": chat_id}, {"_id": 0, "goodbye": 1})
-    return doc.get("goodbye", True) if doc else True
-
-
-async def isGoodbye(chat_id) -> bool:
-    doc = await welcome.find_one({"chat_id": chat_id}, {"_id": 0, "goodbye_message.text": 1})
-    return bool(doc and doc.get("goodbye_message", {}).get("text"))
+    return await _greeting_flag(chat_id, "goodbye", True)
 
 
 async def SetCleanService(chat_id, clean_service):

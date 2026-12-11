@@ -18,22 +18,28 @@ async def setWarnLimit(client, message):
     if not await user_has_permission(message, privileges="can_change_info"):
         return
 
-    if not len(message.text.split()) >= 2:
+    args = message.text.split()
+    if len(args) < 2:
         await reply_usage(message, setWarnLimit)
         return
 
-    warn_limit_arg = message.text.split()[1]
-    if not warn_limit_arg.isdigit():
+    warn_limit_arg = args[1]
+    try:
+        limit = int(warn_limit_arg) if warn_limit_arg.isdecimal() else -1
+    except ValueError:
+        limit = -1
+    if limit < 0:
         return await message.reply(
             tr("set_warn_limit.not_valid_integer", warn_limit_arg=warn_limit_arg)
         )
 
-    if int(warn_limit_arg) > 50:
+    if limit > 50:
         return await message.reply(tr("set_warn_limit.the_maximum_warning_limit_is_50"))
 
-    if int(warn_limit_arg) == 0:
+    if limit == 0:
         return await message.reply(tr("set_warn_limit.the_warning_limit_has_to_be_set"))
 
+    await set_warn_limit_db(chat_id, limit)
     await message.reply(
         tr(
             "set_warn_limit.warn_limit_settings_has_updated",
@@ -41,4 +47,3 @@ async def setWarnLimit(client, message):
             warn_limit_arg=warn_limit_arg,
         ),
     )
-    await set_warn_limit_db(chat_id, int(warn_limit_arg))

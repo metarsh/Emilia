@@ -1,26 +1,28 @@
-from Emilia.application import LOGGER
+from urllib.parse import quote
+
 from Emilia.custom_filter import command
 from Emilia.locales import tr
 from Emilia.utils.command_help import reply_usage
+from Emilia.utils.errors import UserFacingError
 from Emilia.utils.http import get
 
 
 @command("pokedex", disable=True)
 async def PokeDex(_, message):
-    if len(message.text.split()) != 2:
+    args = message.text.split()
+    if len(args) != 2:
         await reply_usage(message, PokeDex)
         return
 
-    pokemon = message.text.split(None, 1)[1]
+    pokemon = quote(args[1], safe="")
     pokedex_url = f"https://pokeapi.co/api/v2/pokemon/{pokemon}"
 
     r = await get(pokedex_url)
     if r.status == 404:
         return await message.reply_text(tr("pokedex.wrong_pokemon_name"))
     r.raise_for_status()
-    result = r.json()
-
     try:
+        result = r.json()
         pokemon_name = result["name"]
         pokedex_id = result["id"]
         types = ", ".join(typo["type"]["name"] for typo in result["types"][:5])
@@ -31,9 +33,8 @@ async def PokeDex(_, message):
             f"{stat['stat']['name']}: {stat['base_stat']}" for stat in result["stats"]
         )
 
-    except (KeyError, TypeError) as e:
-        LOGGER.error(str(e))
-        return
+    except (KeyError, TypeError, ValueError) as error:
+        raise UserFacingError("pokedex.provider_unavailable") from error
 
     caption = tr(
         "pokedex.pokemon_pokedex_type_abilities_height_weight_stats",

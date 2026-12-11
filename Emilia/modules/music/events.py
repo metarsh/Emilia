@@ -15,7 +15,7 @@ from pytgcalls.types import ChatUpdate, StreamEnded
 from Emilia.application import pgram
 from Emilia.database.chats_settings import get_autoplay_setting_cached
 from Emilia.locales import tr
-from Emilia.modules.music.core.call import emilia_call
+from Emilia.modules.music.core.call import music_runtime
 from Emilia.modules.music.core.youtube import (
     ensure_local_file,
     get_related_tracks,
@@ -80,7 +80,6 @@ async def _send_now_playing_message(
         await set_playback_message_id(chat_id, sent.id)
 
 
-@emilia_call.on_update(filters.stream_end())
 async def on_stream_end_handler(client, update: StreamEnded):
     chat_id = update.chat_id
     if not _stream_end_ready(chat_id, update.stream_type):
@@ -287,7 +286,7 @@ async def _end_playback(chat_id, notice: str = None):
     await set_now_playing(chat_id, None)
     await set_paused(chat_id, False)
     try:
-        await emilia_call.leave_call(chat_id)
+        await music_runtime.voice().leave_call(chat_id)
     except NotInCallError:
         pass
     except (
@@ -303,13 +302,6 @@ async def _end_playback(chat_id, notice: str = None):
         await pgram.send_message(chat_id, notice)
 
 
-@emilia_call.on_update(
-    filters.chat_update(
-        ChatUpdate.Status.KICKED
-        | ChatUpdate.Status.LEFT_GROUP
-        | ChatUpdate.Status.CLOSED_VOICE_CHAT
-    )
-)
 async def on_chat_update_handler(client, update: ChatUpdate):
     _clear_stream_end_state(update.chat_id)
     await session_finish(update.chat_id)
@@ -318,3 +310,14 @@ async def on_chat_update_handler(client, update: ChatUpdate):
     await set_playback_message_id(update.chat_id, None)
     if update.status in (ChatUpdate.Status.KICKED, ChatUpdate.Status.LEFT_GROUP):
         await forget_assistant_membership(update.chat_id)
+
+
+def register_voice_handlers(voice):
+    voice.on_update(filters.stream_end())(on_stream_end_handler)
+    voice.on_update(
+        filters.chat_update(
+            ChatUpdate.Status.KICKED
+            | ChatUpdate.Status.LEFT_GROUP
+            | ChatUpdate.Status.CLOSED_VOICE_CHAT
+        )
+    )(on_chat_update_handler)

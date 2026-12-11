@@ -15,26 +15,17 @@ async def FilterCheckker(client, message):
         return
     chat_id = message.chat.id
 
-    # If 'chat_id' has no filters then simply return
-    if len(await get_filters_list(chat_id)) == 0:
-        return
-
-    ALL_FILTERS = await get_filters_list(chat_id)
-    for filter_ in ALL_FILTERS:
-        if (
-            message.text
-            and message.text.split()
-            and message.text.split()[0] == "filter"
-            and len(message.text.split()) >= 2
-            and message.text.split()[1] == filter_
-        ):
+    words = (message.text or "").split(maxsplit=2)
+    for filter_name in await get_filters_list(chat_id):
+        if words[:2] == ["filter", filter_name]:
             return
 
-        pattern = r"( |^|[^\w])" + re.escape(filter_) + r"( |$|[^\w])"
+        pattern = r"( |^|[^\w])" + re.escape(filter_name) + r"( |$|[^\w])"
         if any(re.search(pattern, text, flags=re.IGNORECASE) for text in trigger_texts):
-            filter_name, content, text, data_type, reply_to_sender = await get_filter(
-                chat_id, filter_
-            )
+            saved = await get_filter(chat_id, filter_name)
+            if saved is None:
+                continue
+            _, content, text, data_type, reply_to_sender = saved
             await SendFilterMessage(
                 client,
                 message,

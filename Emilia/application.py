@@ -1,24 +1,26 @@
+"""Compose the process-owned clients, storage pools, scheduler and structured log sinks."""
+
 import logging
 import os
 import queue
 import sys
 from logging.handlers import RotatingFileHandler
 
-import orjson
 import redis.asyncio as redis
 from pymongo import AsyncMongoClient
-from pyrogram import Client
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 
 from Emilia.config import Config
 from Emilia.services.plugins import plugin_config
 from Emilia.services.scheduler import ManagedScheduler
+from Emilia.services.telegram_client import EmiliaClient
 from Emilia.utils.ads import install_ad_hooks
+from Emilia.utils.json_codec import encode_json
 from Emilia.utils.trace import TRACE_ID
 from Emilia.utils.write_guard import install_write_guard
 
-Config.validate()
+LOGGER = logging.getLogger("Emilia")
 
 
 class JSONFormatter(logging.Formatter):
@@ -40,7 +42,7 @@ class JSONFormatter(logging.Formatter):
             log_record["exception"] = self.formatException(record.exc_info)
         from Emilia.utils.logging import redact
 
-        return redact(orjson.dumps(log_record, default=str).decode())
+        return redact(encode_json(log_record, default=str))
 
 
 _log_listener = None
@@ -87,58 +89,80 @@ async def shutdown_logging():
     await stop_listener(listener)
 
 
-for directory in (Config.SESSION_DIRECTORY, Config.STATE_DIR, Config.TEMP_DOWNLOAD_DIRECTORY):
-    os.makedirs(directory, mode=0o700, exist_ok=True)
+class Runtime:
+    """Own the shared service clients for one Emilia process."""
 
-LOGGER = _setup_emilia_logging()
+    def __init__(self):
+        Config.validate()
+        for directory in (
+            Config.SESSION_DIRECTORY,
+            Config.STATE_DIR,
+            Config.TEMP_DOWNLOAD_DIRECTORY,
+        ):
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        self.scheduler = ManagedScheduler(timezone=Config.TIMEZONE)
+        self.mongo = AsyncMongoClient(
+            Config.MONGO_DB_URL,
+            maxPoolSize=Config.MONGO_MAX_POOL_SIZE,
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+            socketTimeoutMS=20000,
+            retryWrites=True,
+            tz_aware=True,
+        )
+        self.db = self.mongo[Config.MONGO_DATABASE]
+        self.redis_client = redis.Redis.from_pool(
+            redis.BlockingConnectionPool.from_url(
+                Config.REDIS_URL,
+                password=Config.REDIS_PASSWORD,
+                decode_responses=True,
+                health_check_interval=30,
+                socket_connect_timeout=5,
+                socket_timeout=10,
+                max_connections=Config.REDIS_MAX_CONNECTIONS,
+                timeout=1,
+                retry=Retry(NoBackoff(), 0),
+            )
+        )
+        self.pgram = EmiliaClient(
+            name="emilia_main",
+            api_id=Config.API_ID,
+            api_hash=Config.API_HASH,
+            bot_token=Config.TOKEN,
+            workers=32,
+            plugins=plugin_config(),
+            workdir=Config.SESSION_DIRECTORY,
+            sleep_threshold=10,
+        )
+        self.pgram.is_clone = False
+        self.pgram.owner_id = Config.OWNER_ID
+        install_ad_hooks()
+        install_write_guard()
 
-scheduler = ManagedScheduler(timezone=Config.TIMEZONE)
 
-LOGGER.info("Starting %s", Config.BOT_NAME)
-pyro_plugins = plugin_config()
+_runtime: Runtime | None = None
+_RUNTIME_FIELDS = {"mongo", "db", "redis_client", "pgram", "scheduler"}
 
-mongo = AsyncMongoClient(
-    Config.MONGO_DB_URL,
-    maxPoolSize=Config.MONGO_MAX_POOL_SIZE,
-    serverSelectionTimeoutMS=5000,
-    connectTimeoutMS=5000,
-    socketTimeoutMS=20000,
-    retryWrites=True,
-    tz_aware=True,
-)
-db = mongo[Config.MONGO_DATABASE]
 
-redis_client = redis.Redis.from_pool(
-    redis.BlockingConnectionPool.from_url(
-        Config.REDIS_URL,
-        password=Config.REDIS_PASSWORD,
-        decode_responses=True,
-        health_check_interval=30,
-        socket_connect_timeout=5,
-        socket_timeout=10,
-        max_connections=Config.REDIS_MAX_CONNECTIONS,
-        timeout=1,
-        retry=Retry(NoBackoff(), 0),
-    )
-)
+def get_runtime() -> Runtime:
+    global _runtime
+    if _runtime is None:
+        _runtime = Runtime()
+    return _runtime
 
-from Emilia.utils.metrics import MetricsLogHandler  # noqa: E402
 
-if _log_listener is not None:
-    _log_listener.handlers = _log_listener.handlers + (MetricsLogHandler(),)
+def __getattr__(name):
+    # Keep application imports stable for feature modules during the transition.
+    if name in _RUNTIME_FIELDS:
+        return getattr(get_runtime(), name)
+    raise AttributeError(name)
 
-pgram = Client(
-    name="emilia_main",
-    api_id=Config.API_ID,
-    api_hash=Config.API_HASH,
-    bot_token=Config.TOKEN,
-    workers=32,
-    plugins=pyro_plugins,
-    workdir=Config.SESSION_DIRECTORY,
-    sleep_threshold=10,
-)
-pgram.is_clone = False
-pgram.owner_id = Config.OWNER_ID
 
-install_ad_hooks()
-install_write_guard()
+def start_logging():
+    if _log_listener is not None:
+        return
+    from Emilia.utils.metrics import MetricsLogHandler
+
+    _setup_emilia_logging()
+    _log_listener.handlers += (MetricsLogHandler(),)
+    LOGGER.info("Starting %s", Config.BOT_NAME)

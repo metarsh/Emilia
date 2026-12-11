@@ -1,9 +1,8 @@
 import html
 
 from Emilia.custom_filter import command
-from Emilia.database.warnings import get_warn_mode, warn_limit
+from Emilia.database.warnings import WarnModeMap, get_warn_settings
 from Emilia.locales import tr
-from Emilia.modules.warnings.set_warn_mode import WarnModeMap
 from Emilia.utils.chat_context import effective_chat, effective_chat_id
 from Emilia.utils.chat_status import is_user_admin
 from Emilia.utils.decorators import anonadmin_checker
@@ -24,13 +23,12 @@ async def warnings(client, message):
     if not await is_user_admin(message):
         return
 
-    warn_chat_limit = await warn_limit(chat_id)
+    warn_chat_limit, (warn_mode_in, _) = await get_warn_settings(chat_id)
     text = tr(
         "warnings.there_warning_limit",
         warn_chat_limit=warn_chat_limit,
         chat_title=html.escape(chat_title),
     )
-    warn_mode_in, warn_mode_time = await get_warn_mode(chat_id)
     warn_mode = warn_mode_map(warn_mode_in)
     if warn_mode == "Ban":
         text += tr("warnings.when_limit_has_exceeded_user_will_banned")

@@ -6,9 +6,7 @@ from Emilia.locales import tr
 from Emilia.utils.chat_context import effective_chat, effective_chat_id
 from Emilia.utils.chat_status import user_has_permission
 from Emilia.utils.decorators import anonadmin_checker
-
-PRIVATE_RULES_TRUE = ["yes", "on"]
-PRIVATE_RULES_FALSE = ["no", "off"]
+from Emilia.utils.toggle import parse_toggle
 
 
 @command("privaterules", chat_scope="group", allow_connected=True)
@@ -20,32 +18,20 @@ async def private_rules(client, message):
     if not await user_has_permission(message, privileges="can_change_info"):
         return
 
-    command = message.text.split(" ")
-    if not (len(command) == 1):
-        args = command[1]
+    words = message.text.split(" ")
+    enabled = await get_private_note(chat_id) if len(words) == 1 else parse_toggle(words[1])
+    if enabled is None and len(words) > 1:
+        await message.reply(tr("private_rules.i_only_understand_the_following_yes_no"))
+        return
 
-        if args in PRIVATE_RULES_TRUE:
-            await message.reply(tr("private_rules.use_of_rules_will_send_the_rules"))
-            await set_private_rule(chat_id, True)
-
-        elif args in PRIVATE_RULES_FALSE:
-            await message.reply(
-                tr(
-                    "private_rules.all_rules_commands_will_send_the_rules",
-                    chat_title=html.escape(chat_title),
-                ),
-            )
-            await set_private_rule(chat_id, False)
-
-        else:
-            await message.reply(tr("private_rules.i_only_understand_the_following_yes_no"))
+    if len(words) > 1:
+        await set_private_rule(chat_id, enabled)
+    if enabled:
+        await message.reply(tr("private_rules.use_of_rules_will_send_the_rules"))
     else:
-        if await get_private_note(chat_id):
-            await message.reply(tr("private_rules.use_of_rules_will_send_the_rules"))
-        else:
-            await message.reply(
-                tr(
-                    "private_rules.all_rules_commands_will_send_the_rules",
-                    chat_title=html.escape(chat_title),
-                )
+        await message.reply(
+            tr(
+                "private_rules.all_rules_commands_will_send_the_rules",
+                chat_title=html.escape(chat_title),
             )
+        )

@@ -2,7 +2,7 @@ from Emilia.custom_filter import command
 from Emilia.database.welcome import GetCaptchaSettings, SetCaptchaMode
 from Emilia.locales import tr
 from Emilia.utils.chat_context import effective_chat_id
-from Emilia.utils.chat_status import is_bot_admin, user_has_permission
+from Emilia.utils.chat_status import user_has_permission
 from Emilia.utils.decorators import anonadmin_checker
 
 CAPTCHA_MODE_MAP = {
@@ -20,10 +20,6 @@ async def CaptchaMode(client, message):
     if not await user_has_permission(
         message, chat_id=chat_id, privileges="can_change_info", fresh=True
     ):
-        return
-
-    if not await is_bot_admin(message, chat_id=chat_id, silent=True, fresh=True):
-        await message.reply(tr("captcha.i_need_to_be_admin_with_the"))
         return
 
     command = message.text.split()

@@ -1,4 +1,4 @@
-from enum import Enum, auto
+from enum import Enum
 
 
 class ExtendedEnum(Enum):
@@ -8,40 +8,40 @@ class ExtendedEnum(Enum):
 
 
 class LocksMap(ExtendedEnum):
-    all = auto()
-    album = auto()
-    audio = auto()
-    bot = auto()
-    button = auto()
-    command = auto()
-    comment = auto()
-    contact = auto()
-    document = auto()
-    email = auto()
-    emojigame = auto()
-    forward = auto()
-    forwardbot = auto()
-    forwardchannel = auto()
-    forwarduser = auto()
-    game = auto()
-    gif = auto()
-    inline = auto()
-    invitelink = auto()
-    location = auto()
-    phone = auto()
-    photo = auto()
-    poll = auto()
-    rtl = auto()
-    sticker = auto()
-    text = auto()
-    url = auto()
-    video = auto()
-    videonote = auto()
-    voice = auto()
-    reaction = auto()
-    outsidereaction = auto()
-    guestbot = auto()
-    emojicustom = auto()
-    spoiler = auto()
-    format = auto()
-    code = auto()
+    all = 1
+    album = 2
+    audio = 3
+    bot = 4
+    button = 5
+    command = 6
+    comment = 7
+    contact = 8
+    document = 9
+    email = 10
+    emojigame = 11
+    forward = 12
+    forwardbot = 13
+    forwardchannel = 14
+    forwarduser = 15
+    game = 16
+    gif = 17
+    inline = 18
+    invitelink = 19
+    location = 20
+    phone = 21
+    photo = 22
+    poll = 23
+    rtl = 24
+    sticker = 25
+    text = 26
+    url = 27
+    video = 28
+    videonote = 29
+    voice = 30
+    reaction = 31
+    outsidereaction = 32
+    guestbot = 33
+    emojicustom = 34
+    spoiler = 35
+    format = 36
+    code = 37

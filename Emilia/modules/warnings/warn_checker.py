@@ -1,54 +1,94 @@
+import asyncio
+import html
 from datetime import UTC, datetime, timedelta
+from typing import NamedTuple
 
-from pyrogram.enums import ChatType
+from pyrogram.enums import ChatType, ParseMode
 
 from Emilia.database.warnings import (
-    count_user_warn,
-    get_all_warn_reason,
-    get_warn_mode,
-    reset_user_warns,
-    warn_limit,
+    WarnModeMap,
+    format_warn_reasons,
+    get_warn_history,
+    get_warn_settings,
+    remove_warn_batch,
+    warning_claim,
+    warning_registration,
 )
 from Emilia.locales import tr
-from Emilia.utils.chat_context import effective_chat, effective_chat_id
-from Emilia.utils.restrictions import restrict_member
+from Emilia.utils.chat_context import effective_chat
+from Emilia.utils.restrictions import kick_member, restrict_member
 
 
-async def warn_checker(client, message, user_id, silent=False):
-    chat_id = effective_chat_id(message)
-    count = await count_user_warn(chat_id, user_id)
-    limit = await warn_limit(chat_id)
+class WarningOutcome(NamedTuple):
+    event: str
+    count: int
+    limit: int
+
+
+async def warn_checker(client, message, user, warning_id, silent=False):
+    chat = effective_chat(message)
+    (count, present), (limit, _) = await asyncio.gather(
+        warning_registration(chat.id, user.id, warning_id), get_warn_settings(chat.id)
+    )
+    if not present:
+        return WarningOutcome("WARN_RECORDED", count, limit)
     if count < limit:
-        return False, "WARN"
-    mode, duration = await get_warn_mode(chat_id)
-    if mode in {3, 4, 5} and effective_chat(message).type != ChatType.SUPERGROUP:
-        await message.reply_text(tr("errors.supergroup_only"))
-        return None, ""
-    until = datetime.now(UTC) + timedelta(seconds=int(duration or 0))
-    if mode == 1:
-        await client.ban_chat_member(chat_id, user_id)
-        event, text_key = "WARN_BAN", "warn_checker.s_warnings_banned"
-    elif mode == 2:
-        await client.ban_chat_member(chat_id, user_id)
-        await client.unban_chat_member(chat_id, user_id)
-        event, text_key = "WARN_KICK", "warn_checker.s_warnings_kicked"
-    elif mode == 3:
-        await restrict_member(chat_id, user_id, client=client)
-        event, text_key = "WARN_MUTE", "warn_checker.s_warnings_muted"
-    elif mode == 4:
-        await client.ban_chat_member(chat_id, user_id, until_date=until)
-        event, text_key = "WARN_TEMP_BAN", "warn_checker.s_warnings_temporarily_banned"
-    elif mode == 5:
-        await restrict_member(chat_id, user_id, until_date=int(until.timestamp()), client=client)
-        event, text_key = "WARN_TEMP_MUTE", "warn_checker.s_warnings_temporarily_muted"
-    else:
-        return None, ""
-    reasons = await get_all_warn_reason(chat_id, user_id)
-    await reset_user_warns(chat_id, user_id)
+        return WarningOutcome("WARN", count, limit)
+
+    async with warning_claim(chat.id, user.id):
+        limit, (stored_mode, duration) = await get_warn_settings(chat.id)
+        history = await get_warn_history(chat.id, user.id)
+        count = len(history)
+        if not any(warn.get("warn_id") == warning_id for warn in history):
+            # A concurrent escalation already included this warning.
+            return WarningOutcome("WARN_RECORDED", count, limit)
+        if count < limit:
+            return WarningOutcome("WARN", count, limit)
+
+        mode = WarnModeMap(stored_mode)
+        if chat.type == ChatType.GROUP:
+            if mode in {WarnModeMap.Mute, WarnModeMap.Tban, WarnModeMap.Tmute}:
+                await message.reply_text(tr("errors.supergroup_only"))
+                return WarningOutcome("WARN_RECORDED", count, limit)
+            mode = WarnModeMap.Kick
+        event, text_key = await _punish(client, chat, user.id, mode, duration)
+        await remove_warn_batch(chat.id, user.id, [warn["_id"] for warn in history])
+
     if not silent:
-        user = await client.get_users(user_id)
-        await message.reply(
-            tr(text_key, countuser_warn=count, warnlimit=limit, user_mention=user.mention)
-            + "".join(reasons)
+        details = "".join(format_warn_reasons(history)).encode("utf-16-le")
+        if len(details) > 7000:
+            details = details[:7000].decode("utf-16-le", errors="ignore") + "…"
+        else:
+            details = details.decode("utf-16-le")
+        await message.reply_text(
+            tr(
+                text_key,
+                countuser_warn=count,
+                warnlimit=limit,
+                user_mention=user.mention(style=ParseMode.HTML),
+            )
+            + html.escape(details),
+            parse_mode=ParseMode.HTML,
         )
-    return True, event
+    return WarningOutcome(event, count, limit)
+
+
+async def _punish(client, chat, user_id, mode, duration):
+    if mode == WarnModeMap.Ban:
+        await client.ban_chat_member(chat.id, user_id)
+        return "WARN_BAN", "warn_checker.s_warnings_banned"
+    if mode == WarnModeMap.Kick:
+        await kick_member(client, chat.id, user_id, chat_type=chat.type)
+        return "WARN_KICK", "warn_checker.s_warnings_kicked"
+    if mode == WarnModeMap.Mute:
+        await restrict_member(chat.id, user_id, client=client)
+        return "WARN_MUTE", "warn_checker.s_warnings_muted"
+
+    if not isinstance(duration, int) or not 60 <= duration < 366 * 86400:
+        raise ValueError("Invalid stored warning duration")
+    until = datetime.now(UTC) + timedelta(seconds=duration)
+    if mode == WarnModeMap.Tban:
+        await client.ban_chat_member(chat.id, user_id, until_date=until)
+        return "WARN_TEMP_BAN", "warn_checker.s_warnings_temporarily_banned"
+    await restrict_member(chat.id, user_id, until_date=until, client=client)
+    return "WARN_TEMP_MUTE", "warn_checker.s_warnings_temporarily_muted"

@@ -1,5 +1,3 @@
-from pyrogram.types import InlineKeyboardMarkup
-
 from Emilia.custom_filter import command
 from Emilia.database.welcome import (
     DEFAUT_GOODBYE,
@@ -7,17 +5,13 @@ from Emilia.database.welcome import (
     GetGoobye,
     GetGoodbyemessageOnOff,
     SetGoodbyeMessageOnOff,
-    isGoodbye,
 )
 from Emilia.locales import tr
-from Emilia.utils.button_gen import button_markdown_parser
 from Emilia.utils.chat_context import effective_chat_id
 from Emilia.utils.chat_status import user_has_permission
 from Emilia.utils.decorators import anonadmin_checker
-from Emilia.utils.welcome_sender import SendWelcomeMessage
-
-GOODBYE_TRUE = ["on", "yes"]
-GOODBYE_FALSE = ["off", "no"]
+from Emilia.utils.toggle import parse_toggle
+from Emilia.utils.welcome_sender import send_greeting_preview
 
 
 @command("goodbye", chat_scope="group", allow_connected=True)
@@ -28,54 +22,33 @@ async def Welcome(client, message):
     if not await user_has_permission(message, chat_id=chat_id, privileges="can_change_info"):
         return
 
-    command = message.text.split(" ")
-    if not (len(command) == 1):
-        GetWelcomeArg = command[1]
-        if GetWelcomeArg in GOODBYE_TRUE:
-            await SetGoodbyeMessageOnOff(chat_id, goodbye_message=True)
-            await message.reply(tr("goodbye.i_ll_be_saying_goodbye_to_any"))
-
-        elif GetWelcomeArg in GOODBYE_FALSE:
-            await SetGoodbyeMessageOnOff(chat_id, goodbye_message=False)
-            await message.reply(tr("goodbye.i_ll_stay_quiet_when_people_leave"))
-
-        else:
+    words = message.text.split(" ")
+    if len(words) > 1:
+        enabled = parse_toggle(words[1])
+        if enabled is None:
             await message.reply(tr("errors.invalid_toggle"))
-
-    elif len(command) == 1:
-        if await GetGoodbyemessageOnOff(chat_id):
-            GoodByeMessage = "true"
-        else:
-            GoodByeMessage = "false"
-
-        if await GetCleanService(chat_id):
-            CleanService = "true"
-        else:
-            CleanService = "false"
-
-        GOODBYE_MESSAGE = tr(
-            "goodbye.am_currently_saying_goodbye_users_am_currently_deleting",
-            goodbyemessage=GoodByeMessage,
-            cleanservice=CleanService,
-        )
-
-        GoodByeSentMessage = await message.reply(GOODBYE_MESSAGE)
-
-        if await isGoodbye(chat_id):
-            Content, Text, DataType = await GetGoobye(chat_id)
-            Text, buttons = button_markdown_parser(Text)
-
-            reply_markup = None
-            if len(buttons) > 0:
-                reply_markup = InlineKeyboardMarkup(buttons)
-            GoodByeSentMessage = await SendWelcomeMessage(
-                client,
-                message,
-                None,
-                Content,
-                Text,
-                DataType,
-                reply_markup=reply_markup,
+            return
+        await SetGoodbyeMessageOnOff(chat_id, goodbye_message=enabled)
+        await message.reply(
+            tr(
+                "goodbye.i_ll_be_saying_goodbye_to_any"
+                if enabled
+                else "goodbye.i_ll_stay_quiet_when_people_leave"
             )
-        else:
-            await GoodByeSentMessage.reply(DEFAUT_GOODBYE)
+        )
+        return
+
+    goodbye = "true" if await GetGoodbyemessageOnOff(chat_id) else "false"
+    clean = "true" if await GetCleanService(chat_id) else "false"
+    sent = await message.reply(
+        tr(
+            "goodbye.am_currently_saying_goodbye_users_am_currently_deleting",
+            goodbyemessage=goodbye,
+            cleanservice=clean,
+        )
+    )
+    greeting = await GetGoobye(chat_id)
+    if greeting and greeting[1]:
+        await send_greeting_preview(client, message, None, greeting)
+    else:
+        await sent.reply(DEFAUT_GOODBYE)

@@ -2,6 +2,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from textwrap import indent
 from urllib.parse import urljoin, urlsplit
 
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -89,59 +90,64 @@ ANIME_TEMPLATE = tr("anime.id_mal_id_official_site")
 
 
 # GraphQL Queries.
-ANIME_QUERY = """
-query ($id: Int, $idMal:Int, $search: String) {
-    Media (id: $id, idMal: $idMal, search: $search, type: ANIME) {
-        id
-        idMal
-        title {
-            romaji
-            english
-            native
-        }
-        format
-        status
-        episodes
-        duration
-        countryOfOrigin
-        source (version: 2)
-        trailer {
-            id
-            site
-        }
-        genres
-        tags {
-            name
-        }
-        averageScore
-        relations {
-            edges {
-                node {
-                    title {
-                        romaji
-                        english
-                    }
-                    id
-                    type
-                }
-                relationType
+_ANIME_DETAILS = """id
+idMal
+title {
+    romaji
+    english
+    native
+}
+format
+status
+episodes
+duration
+countryOfOrigin
+source (version: 2)
+trailer {
+    id
+    site
+}
+genres
+tags {
+    name
+}
+averageScore
+relations {
+    edges {
+        node {
+            title {
+                romaji
+                english
             }
+            @RELATION_ID@type
         }
-        nextAiringEpisode {
-            timeUntilAiring
-            episode
-        }
-        isAdult
-        isFavourite
-        mediaListEntry {
-            status
-            score
-            id
-        }
-        siteUrl
+        relationType
     }
 }
+nextAiringEpisode {
+    timeUntilAiring
+    episode
+}
+isAdult
+isFavourite
+mediaListEntry {
+    status
+    score
+    id
+}
+siteUrl
 """
+
+ANIME_QUERY = (
+    """
+query ($id: Int, $idMal:Int, $search: String) {
+    Media (id: $id, idMal: $idMal, search: $search, type: ANIME) {
+"""
+    + indent(_ANIME_DETAILS.replace("@RELATION_ID@", "id\n            "), "        ")
+    + """    }
+}
+"""
+)
 
 ISADULT = """
 query ($id: Int) {
@@ -164,19 +170,19 @@ query ($s: MediaSeason, $y: Int, $sort: [MediaSort]) {
 }
 """
 
-FAV_ANI_QUERY = """
+_FAVOURITES_QUERY = """
 query ($id: Int, $page: Int) {
     User (id: $id) {
         favourites {
-            anime (page: $page, perPage: 10) {
+            @field@ (page: $page, perPage: 10) {
                 pageInfo {
                     lastPage
                     hasNextPage
                 }
                 edges {
                     node {
-                        title {
-                            romaji
+                        @name@ {
+                            @value@
                         }
                         siteUrl
                     }
@@ -187,51 +193,18 @@ query ($id: Int, $page: Int) {
 }
 """
 
-FAV_MANGA_QUERY = """
-query ($id: Int, $page: Int) {
-    User (id: $id) {
-        favourites {
-            manga (page: $page, perPage: 10) {
-                pageInfo {
-                    lastPage
-                    hasNextPage
-                }
-                edges {
-                    node {
-                        title {
-                            romaji
-                        }
-                        siteUrl
-                    }
-                }
-            }
-        }
-    }
-}
-"""
 
-FAV_CHAR_QUERY = """
-query ($id: Int, $page: Int) {
-    User (id: $id) {
-        favourites {
-            characters (page: $page, perPage: 10) {
-                pageInfo {
-                    lastPage
-                    hasNextPage
-                }
-                edges {
-                    node {
-                        name {
-                            full
-                        }
-                        siteUrl
-                    }
-                }
-            }
-        }
-    }
-}
-"""
+def _favourites_query(field: str, name: str, value: str) -> str:
+    return (
+        _FAVOURITES_QUERY.replace("@field@", field)
+        .replace("@name@", name)
+        .replace("@value@", value)
+    )
+
+
+FAV_ANI_QUERY = _favourites_query("anime", "title", "romaji")
+FAV_MANGA_QUERY = _favourites_query("manga", "title", "romaji")
+FAV_CHAR_QUERY = _favourites_query("characters", "name", "full")
 
 VIEWER_QRY = """
 query {
@@ -281,10 +254,10 @@ query ($search: String) {
 }
 """
 
-ANIME_MUTATION = """
+_TOGGLE_FAVOURITE = """
 mutation ($id: Int) {
-    ToggleFavourite (animeId: $id) {
-        anime {
+    ToggleFavourite (@argument@: $id) {
+        @field@ {
             pageInfo {
                 total
             }
@@ -293,41 +266,15 @@ mutation ($id: Int) {
 }
 """
 
-MANGA_MUTATION = """
-mutation ($id: Int) {
-    ToggleFavourite (mangaId: $id) {
-        manga {
-            pageInfo {
-                total
-            }
-        }
-    }
-}
-"""
 
-STUDIO_MUTATION = """
-mutation ($id: Int) {
-    ToggleFavourite (studioId: $id) {
-        studios {
-            pageInfo {
-                total
-            }
-        }
-    }
-}
-"""
+def _favourite_mutation(argument: str, field: str) -> str:
+    return _TOGGLE_FAVOURITE.replace("@argument@", argument).replace("@field@", field)
 
-CHAR_MUTATION = """
-mutation ($id: Int) {
-    ToggleFavourite (characterId: $id) {
-        characters {
-            pageInfo {
-                total
-            }
-        }
-    }
-}
-"""
+
+ANIME_MUTATION = _favourite_mutation("animeId", "anime")
+MANGA_MUTATION = _favourite_mutation("mangaId", "manga")
+STUDIO_MUTATION = _favourite_mutation("studioId", "studios")
+CHAR_MUTATION = _favourite_mutation("characterId", "characters")
 
 ANILIST_MUTATION = """
 mutation ($id: Int, $status: MediaListStatus) {
@@ -443,7 +390,8 @@ query ($id: Int) {
 }
 """
 
-PAGE_QUERY = """
+PAGE_QUERY = (
+    """
 query ($search: String, $page: Int) {
     Page (perPage: 1, page: $page) {
         pageInfo {
@@ -451,56 +399,13 @@ query ($search: String, $page: Int) {
             hasNextPage
         }
         media (search: $search, type: ANIME) {
-            id
-            idMal
-            title {
-                romaji
-                english
-                native
-            }
-            format
-            status
-            episodes
-            duration
-            countryOfOrigin
-            source (version: 2)
-            trailer {
-                id
-                site
-            }
-            genres
-            tags {
-                name
-            }
-            averageScore
-            relations {
-                edges {
-                    node {
-                        title {
-                            romaji
-                            english
-                        }
-                        type
-                    }
-                    relationType
-                }
-            }
-            nextAiringEpisode {
-                timeUntilAiring
-                episode
-            }
-            isAdult
-            isFavourite
-            mediaListEntry {
-                status
-                score
-                id
-            }
-            siteUrl
-        }
+"""
+    + indent(_ANIME_DETAILS.replace("@RELATION_ID@", ""), "            ")
+    + """        }
     }
 }
 """
+)
 
 CHARACTER_QUERY = """
 query ($id: Int, $search: String, $page: Int) {
@@ -628,15 +533,15 @@ fragment kek on ListActivity {
 }
 """
 
-TOP_QUERY = """
-query ($gnr: String, $page: Int) {
+_TOP_ANIME_QUERY = """
+query (@variable@$page: Int) {
     Page (perPage: 15, page: $page) {
         pageInfo {
             lastPage
             total
             hasNextPage
         }
-        media (genre: $gnr, sort: SCORE_DESC, type: ANIME) {
+        media (@filter@sort: SCORE_DESC, type: ANIME) {
             title {
                 romaji
             }
@@ -645,39 +550,16 @@ query ($gnr: String, $page: Int) {
 }
 """
 
-TOPT_QUERY = """
-query ($gnr: String, $page: Int) {
-    Page (perPage: 15, page: $page) {
-        pageInfo {
-            lastPage
-            total
-            hasNextPage
-        }
-        media (tag: $gnr, sort: SCORE_DESC, type: ANIME) {
-            title {
-                romaji
-            }
-        }
-    }
-}
-"""
 
-ALLTOP_QUERY = """
-query ($page: Int) {
-    Page (perPage: 15, page: $page) {
-        pageInfo {
-            lastPage
-            total
-            hasNextPage
-        }
-        media (sort: SCORE_DESC, type: ANIME) {
-            title {
-                romaji
-            }
-        }
-    }
-}
-"""
+def _top_anime_query(field: str = "") -> str:
+    return _TOP_ANIME_QUERY.replace("@variable@", "$gnr: String, " if field else "").replace(
+        "@filter@", f"{field}: $gnr, " if field else ""
+    )
+
+
+TOP_QUERY = _top_anime_query("genre")
+TOPT_QUERY = _top_anime_query("tag")
+ALLTOP_QUERY = _top_anime_query()
 
 GET_GENRES = """
 query {
@@ -753,6 +635,15 @@ query ($id: Int, $page: Int) {
     }
 }
 """
+
+
+def _page_buttons(page, has_next, callback):
+    buttons = []
+    if page != 1:
+        buttons.append(InlineKeyboardButton(tr("anime.prev"), callback_data=callback(page - 1)))
+    if has_next:
+        buttons.append(InlineKeyboardButton(tr("buttons.next"), callback_data=callback(page + 1)))
+    return [buttons] if buttons else []
 
 
 async def get_studios(qry, page, user, duser=None, auth: bool = False):
@@ -834,61 +725,18 @@ async def get_studio_animes(id_, page, qry, rp, user, duser=None, auth: bool = F
     msg = tr("anime.list_animes_studio", name=result["data"]["Studio"]["name"])
     for i in data:
         msg += f"\n⚬ `{i['node']['title']['romaji']}`" + f" __({i['node']['seasonYear']})__"
-    btns = []
-    if not duser:
-        duser = user
-    pi = result["data"]["Studio"]["media"]["pageInfo"]
-    if pi["hasNextPage"] is False:
-        if int(page) == 1:
-            btns.append(
-                [
-                    InlineKeyboardButton(
-                        tr("buttons.back"),
-                        callback_data=f"pgstudio_{rp}_{qry}_{auth}_{duser}",
-                    )
-                ]
-            )
-            return msg, btns
-        else:
-            btns.append(
-                [
-                    InlineKeyboardButton(
-                        tr("anime.prev"),
-                        callback_data=f"stuani_{int(page) - 1}_{id_}_{rp}_{qry}_{auth}_{duser}",
-                    )
-                ]
-            )
-    else:
-        if int(page) == 1:
-            btns.append(
-                [
-                    InlineKeyboardButton(
-                        tr("buttons.next"),
-                        callback_data=f"stuani_2_{id_}_{rp}_{qry}_{auth}_{duser}",
-                    )
-                ]
-            )
-        else:
-            btns.append(
-                [
-                    InlineKeyboardButton(
-                        tr("anime.prev"),
-                        callback_data=f"stuani_{int(page) - 1}_{id_}_{rp}_{qry}_{auth}_{duser}",
-                    ),
-                    InlineKeyboardButton(
-                        tr("buttons.next"),
-                        callback_data=f"stuani_{int(page) + 1}_{id_}_{rp}_{qry}_{auth}_{duser}",
-                    ),
-                ]
-            )
-    btns.append(
-        [
-            InlineKeyboardButton(
-                tr("buttons.back"), callback_data=f"pgstudio_{rp}_{qry}_{auth}_{duser}"
-            )
-        ]
+    duser = duser or user
+    btns = _page_buttons(
+        int(page),
+        result["data"]["Studio"]["media"]["pageInfo"]["hasNextPage"] is not False,
+        lambda target: f"stuani_{target}_{id_}_{rp}_{qry}_{auth}_{duser}",
     )
-    return msg, InlineKeyboardMarkup(btns)
+    back = [
+        InlineKeyboardButton(
+            tr("buttons.back"), callback_data=f"pgstudio_{rp}_{qry}_{auth}_{duser}"
+        )
+    ]
+    return msg, InlineKeyboardMarkup(btns + [back]) if btns else [back]
 
 
 async def get_all_tags(text: str = None):
@@ -991,40 +839,13 @@ async def get_top_animes(gnr: str, page, user):
     for i in data["media"]:
         msg += f"⚬ `{i['title']['romaji']}`\n"
     msg += tr("anime.total_available_animes", total=data["pageInfo"]["total"])
-    btn = []
-    if int(page) == 1:
-        if int(data["pageInfo"]["lastPage"]) != 1:
-            btn.append(
-                [
-                    InlineKeyboardButton(
-                        tr("buttons.next"),
-                        callback_data=f"topanimu_{gnr}_{int(page) + 1}_{user}",
-                    )
-                ]
-            )
-    elif int(page) == int(data["pageInfo"]["lastPage"]):
-        btn.append(
-            [
-                InlineKeyboardButton(
-                    tr("anime.prev"),
-                    callback_data=f"topanimu_{gnr}_{int(page) - 1}_{user}",
-                )
-            ]
-        )
-    else:
-        btn.append(
-            [
-                InlineKeyboardButton(
-                    tr("anime.prev"),
-                    callback_data=f"topanimu_{gnr}_{int(page) - 1}_{user}",
-                ),
-                InlineKeyboardButton(
-                    tr("buttons.next"),
-                    callback_data=f"topanimu_{gnr}_{int(page) + 1}_{user}",
-                ),
-            ]
-        )
-    return [msg, nsfw], InlineKeyboardMarkup(btn) if len(btn) != 0 else ""
+    page = int(page)
+    buttons = _page_buttons(
+        page,
+        page != int(data["pageInfo"]["lastPage"]),
+        lambda target: f"topanimu_{gnr}_{target}_{user}",
+    )
+    return [msg, nsfw], InlineKeyboardMarkup(buttons) if buttons else ""
 
 
 async def get_user_favourites(id_, user, req, page, sighs, duser=None):
@@ -1048,43 +869,13 @@ async def get_user_favourites(id_, user, req, page, sighs, duser=None):
     for i in data["edges"]:
         node_name = i["node"]["title"]["romaji"] if req != "CHAR" else i["node"]["name"]["full"]
         msg += f"⚬ [{node_name}]({i['node']['siteUrl']})\n"
-    btn = []
-    if duser is None:
-        duser = user
-    if int(page) == 1:
-        if int(data["pageInfo"]["lastPage"]) != 1:
-            btn.append(
-                [
-                    InlineKeyboardButton(
-                        tr("buttons.next"),
-                        callback_data=(
-                            f"myfavqry_{req}_{id_}_{str(int(page) + 1)}" + f"_{sighs}_{duser}"
-                        ),
-                    )
-                ]
-            )
-    elif int(page) == int(data["pageInfo"]["lastPage"]):
-        btn.append(
-            [
-                InlineKeyboardButton(
-                    tr("anime.prev"),
-                    callback_data=(f"myfavqry_{req}_{id_}_{str(int(page) - 1)}_{sighs}_{duser}"),
-                )
-            ]
-        )
-    else:
-        btn.append(
-            [
-                InlineKeyboardButton(
-                    tr("anime.prev"),
-                    callback_data=(f"myfavqry_{req}_{id_}_{str(int(page) - 1)}_{sighs}_{duser}"),
-                ),
-                InlineKeyboardButton(
-                    tr("buttons.next"),
-                    callback_data=(f"myfavqry_{req}_{id_}_{str(int(page) + 1)}_{sighs}_{duser}"),
-                ),
-            ]
-        )
+    duser = user if duser is None else duser
+    page = int(page)
+    btn = _page_buttons(
+        page,
+        page != int(data["pageInfo"]["lastPage"]),
+        lambda target: f"myfavqry_{req}_{id_}_{target}_{sighs}_{duser}",
+    )
     btn.append(
         [InlineKeyboardButton(tr("buttons.back"), callback_data=f"myfavs_{id_}_{sighs}_{user}")]
     )
@@ -1184,10 +975,10 @@ async def get_anime(vars_, auth: bool = False, user: int = None, cid: int = None
         error_sts = error[0].get("message")
         return AnimeError(error_sts)
 
-    data = result["data"]["Media"]
+    return await _render_anime(result["data"]["Media"], auth, cid, client, detail=True)
 
-    # Data of all fields in returned json
-    # pylint: disable=possibly-unused-variable
+
+async def _render_anime(data, auth, cid, client, *, detail):
     idm = data.get("id")
     idmal = data.get("idMal")
     romaji = data["title"]["romaji"]
@@ -1233,35 +1024,29 @@ async def get_anime(vars_, auth: bool = False, user: int = None, cid: int = None
                 tr("anime.scored", score=in_list["score"]) if in_list["score"] != 0 else ""
             )
             user_data = f"\n{bl}**{text[4]}:** `{in_ls_stts}{fav}{in_ls_score}`"
-    if data["title"]["english"] is not None:
-        name = f"""[{c_flag}]**{romaji}**
-        __{english}__
-        {native}"""
+    if detail:
+        name = f"[{c_flag}]**{romaji}**"
+        if english is not None:
+            name += f"\n        __{english}__"
+        name += f"\n        {native}"
     else:
-        name = f"""[{c_flag}]**{romaji}**
-        {native}"""
-    prql, prql_id, sql, sql_id = "", None, "", None
-    for i in prqlsql:
-        if i["relationType"] == "PREQUEL" and i["node"]["type"] == "ANIME":
-            pname = (
-                i["node"]["title"]["english"]
-                if i["node"]["title"]["english"] is not None
-                else i["node"]["title"]["romaji"]
-            )
-            prql += f"**{text[10]}:** `{pname}`\n"
-            prql_id = i["node"]["id"]
-            break
-    for i in prqlsql:
-        if i["relationType"] == "SEQUEL" and i["node"]["type"] == "ANIME":
-            sname = (
-                i["node"]["title"]["english"]
-                if i["node"]["title"]["english"] is not None
-                else i["node"]["title"]["romaji"]
-            )
-            sql += f"**{text[9]}:** `{sname}`\n"
-            sql_id = i["node"]["id"]
-            break
-    additional = f"{prql}{sql}"
+        name = f"[{c_flag}]**{english if english is not None else romaji}** (`{native}`)"
+    additional = ""
+    relation_ids = []
+    for relation, label in (("PREQUEL", text[10]), ("SEQUEL", text[9])):
+        node = next(
+            (
+                edge["node"]
+                for edge in prqlsql
+                if edge["relationType"] == relation and edge["node"]["type"] == "ANIME"
+            ),
+            None,
+        )
+        if node is not None:
+            title = node["title"]
+            related_name = title["english"] if title["english"] is not None else title["romaji"]
+            additional += f"**{label}:** `{related_name}`\n"
+        relation_ids.append(node["id"] if detail and node is not None else None)
     surl = f"https://t.me/{bot}/?start=des_ANI_{idm}_desc"
     dura = (
         tr("anime.min_ep", icon=bl, label=text[3], minutes=duration) if duration is not None else ""
@@ -1285,13 +1070,7 @@ async def get_anime(vars_, auth: bool = False, user: int = None, cid: int = None
         finals_ = ANIME_TEMPLATE.format(**locals())
     except KeyError as kys:
         return AnimeError(str(kys))
-    return (
-        title_img,
-        finals_,
-        [idm, in_ls, in_ls_id, isfav, adult],
-        prql_id,
-        sql_id,
-    )
+    return title_img, finals_, [idm, in_ls, in_ls_id, isfav, adult], *relation_ids
 
 
 async def get_anilist(
@@ -1299,108 +1078,14 @@ async def get_anilist(
 ):
     vars_ = {"search": ANIME_DB[qdb], "page": page}
     result = await return_json_senpai(PAGE_QUERY, vars_, auth=auth, user=user)
-
-    if len(result["data"]["Page"]["media"]) == 0:
+    page_data = result["data"]["Page"]
+    if not page_data["media"]:
         return AnimeError(tr("anime.no_results_found_get_anilist"))
-
-    data = result["data"]["Page"]["media"][0]
-    # Data of all fields in returned json
-    # pylint: disable=possibly-unused-variable
-    idm = data.get("id")
-    bot = bot_username(client)
-    idmal = data.get("idMal")
-    romaji = data["title"]["romaji"]
-    english = data["title"]["english"]
-    native = data["title"]["native"]
-    formats = data.get("format")
-    status = data.get("status")
-    episodes = data.get("episodes")
-    duration = data.get("duration")
-    country = data.get("countryOfOrigin")
-    c_flag = cflag(country)
-    source = data.get("source")
-    prqlsql = data.get("relations").get("edges")
-    adult = data.get("isAdult")
-    trailer_link = "N/A"
-    isfav = data.get("isFavourite")
-    gnrs = ", ".join(data["genres"])
-    gnrs_ = ""
-    bl, cs = await uidata(cid)
-    text = get_ui_text(cs)
-    psrc, ptype = text[0], text[1]
-    if len(gnrs) != 0:
-        gnrs_ = f"\n{bl}**{text[7]}:** `{gnrs}`"
-    fav = tr("anime.favourites_get_anime") if isfav is True else ""
-    score = data["averageScore"]
-    avscd = f"\n{bl}**{text[2]}:** `{score}%` 🌟" if score is not None else ""
-    tags = []
-    for i in data["tags"]:
-        tags.append(i["name"])
-    tags_ = f"\n{bl}**{text[8]}:** `{', '.join(tags[:5])}`" if tags != [] else ""
-    in_ls = False
-    in_ls_id = None
-    user_data = ""
-    if auth is True:
-        in_list = data.get("mediaListEntry")
-        if in_list is not None:
-            in_ls = True
-            in_ls_id = in_list["id"]
-            in_ls_stts = in_list["status"]
-            in_ls_score = (
-                tr("anime.scored", score=in_list["score"]) if in_list["score"] != 0 else ""
-            )
-            user_data = f"\n{bl}**{text[4]}:** `{in_ls_stts}{fav}{in_ls_score}`"
-    if data["title"]["english"] is not None:
-        name = f"[{c_flag}]**{english}** (`{native}`)"
-    else:
-        name = f"[{c_flag}]**{romaji}** (`{native}`)"
-    prql, sql = "", ""
-    for i in prqlsql:
-        if i["relationType"] == "PREQUEL" and i["node"]["type"] == "ANIME":
-            pname = (
-                i["node"]["title"]["english"]
-                if i["node"]["title"]["english"] is not None
-                else i["node"]["title"]["romaji"]
-            )
-            prql += f"**{text[10]}:** `{pname}`\n"
-            break
-    for i in prqlsql:
-        if i["relationType"] == "SEQUEL" and i["node"]["type"] == "ANIME":
-            sname = (
-                i["node"]["title"]["english"]
-                if i["node"]["title"]["english"] is not None
-                else i["node"]["title"]["romaji"]
-            )
-            sql += f"**{text[9]}:** `{sname}`\n"
-            break
-    additional = f"{prql}{sql}"
-    additional.replace("-", "")
-    dura = (
-        tr("anime.min_ep", icon=bl, label=text[3], minutes=duration) if duration is not None else ""
-    )
-    air_on = None
-    if data["nextAiringEpisode"]:
-        nextAir = data["nextAiringEpisode"]["timeUntilAiring"]
-        air_on = make_it_rw(nextAir * 1000)
-        eps = data["nextAiringEpisode"]["episode"]
-        th = pos_no(str(eps))
-        air_on += f" | {eps}{th} eps"
-    if air_on is None:
-        eps_ = f"` | `{episodes} eps" if episodes is not None else ""
-        status_air = f"{bl}**{text[6]}:** `{status}{eps_}`"
-    else:
-        status_air = f"{bl}**{text[6]}:** `{status}`\n{bl}**{text[11]}:** `{air_on}`"
-    if data["trailer"] and data["trailer"]["site"] == "youtube":
-        trailer_link = tr("anime.trailer", youtu=data["trailer"]["id"])
-    url = data.get("siteUrl")
-    title_img = f"https://img.anili.st/media/{idm}"
-    surl = f"https://t.me/{bot}/?start=des_ANI_{idm}_desc"
-    hasNextPage = result["data"]["Page"]["pageInfo"]["hasNextPage"]
-    try:
-        finals_ = ANIME_TEMPLATE.format(**locals())
-    except KeyError as kys:
-        return AnimeError(str(kys))
-    return title_img, [finals_, hasNextPage], [idm, in_ls, in_ls_id, isfav, adult]
+    rendered = await _render_anime(page_data["media"][0], auth, cid, client, detail=False)
+    if isinstance(rendered, AnimeError):
+        return rendered
+    image, caption, metadata, _, _ = rendered
+    return image, [caption, page_data["pageInfo"]["hasNextPage"]], metadata
 
 
 async def get_character(query, page, auth: bool = False, user: int = None):

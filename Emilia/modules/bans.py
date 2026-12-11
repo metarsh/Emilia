@@ -1,9 +1,9 @@
 import html
 import time
-from datetime import UTC, datetime
+from datetime import datetime
 
 from pyrogram import filters as pyrofilters
-from pyrogram.enums import ChatType, ParseMode
+from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import MessageDeleteForbidden, RPCError
 from pyrogram.types import (
     Chat,
@@ -16,14 +16,22 @@ from Emilia.application import db as xdb
 from Emilia.custom_filter import command, listen
 from Emilia.database.common import atomic_upsert
 from Emilia.locales import tr
-from Emilia.utils.admins import extract_time, get_time, get_user_reason
+from Emilia.utils.admins import get_time
 from Emilia.utils.chat_context import effective_chat, effective_chat_id
-from Emilia.utils.chat_status import bot_has_permission, can_restrict_member, check_user
+from Emilia.utils.chat_status import (
+    bot_has_permission,
+    can_restrict_member,
+    check_user,
+    get_chat_member_cached,
+    member_is_present,
+)
 from Emilia.utils.decorators import anonadmin_checker, log_to_channel
-from Emilia.utils.get_user import mention_html
+from Emilia.utils.get_user import mention_html, resolve_target
 from Emilia.utils.linked_chat import get_linked_channel
 from Emilia.utils.message_actor import actor_id as sender_id
 from Emilia.utils.message_actor import actor_name
+from Emilia.utils.restrictions import kick_member
+from Emilia.utils.time import time_converter
 
 
 def _is_group(message):
@@ -31,130 +39,69 @@ def _is_group(message):
 
 
 @log_to_channel
-async def execute_operation(
-    client,
-    event,
-    user_id,
-    name,
-    mode,
-    reason="",
-    tt=0,
-    reply_to=None,
-    cb=False,
-    actor_id=777000,
-    actor="Anonymous",
-):
-    if reply_to == event.id:
-        reply_to = event.reply_to_message_id or event.id
-    r = ""
-    if reason:
-        # Use expandable blockquote for the reason
-        r = tr("bans.execute_operation_reason", reason=html.escape(reason))
-
-    actor_html = mention_html(actor_id, actor, client=client)
-    target_html = mention_html(user_id, name, client=client)
-
-    if not await bot_has_permission(event, privileges="can_restrict_members"):
+async def execute_operation(client, event, user_id, name, mode, reason, until):
+    chat = effective_chat(event)
+    deleting = mode in {"dban", "dkick"}
+    rights = ["can_restrict_members", "can_delete_messages"] if deleting else "can_restrict_members"
+    if not await bot_has_permission(event, privileges=rights):
         return
-    if mode in {"dban", "dkick"} and event.reply_to_message_id:
-        if not await bot_has_permission(event, privileges="can_delete_messages"):
-            return
+
+    action = mode.removeprefix("d").removeprefix("s")
+    if action == "ban" and chat.type == ChatType.GROUP:
+        action = "kick"
+    if action == "kick":
+        await kick_member(client, chat.id, user_id, chat_type=chat.type)
+        audit, key, reason_key = "KICK", "bans.yep_has_kicked", "yep_has_kicked"
+    elif action == "tban":
+        await client.ban_chat_member(chat.id, user_id, until_date=until)
+        audit, key, reason_key = (
+            "TEMP_BAN",
+            "bans.yep_has_temporarily_banned",
+            "yep_has_temporarily",
+        )
+    elif action == "unban":
+        await client.unban_chat_member(chat.id, user_id)
+        audit, key, reason_key = "UNBAN", "bans.yep_can_join_group_again_they_were_unbanned", None
+    else:
+        await client.ban_chat_member(chat.id, user_id)
+        audit, key, reason_key = "BAN", "bans.yep_has_banned", "yep_has_banned"
+
+    if mode in {"sban", "skick"}:
+        return audit, user_id, name
+
+    values = {
+        "actor_html": mention_html(sender_id(event), actor_name(event), client=client),
+        "target_html": mention_html(user_id, name, client=client),
+    }
+    if reason_key:
+        values[reason_key] = (
+            tr("bans.execute_operation_reason", reason=html.escape(reason)) if reason else ""
+        )
+    if action == "tban":
+        values["duration_text"] = get_time(max(0, int(until.timestamp() - time.time())))
+    reply_to = None if deleting else (event.reply_to_message_id or event.id)
+    text = tr(key, **values)
+    if deleting:
         try:
             await client.delete_messages(event.chat.id, event.reply_to_message_id)
         except MessageDeleteForbidden:
-            return await event.reply_text(tr("bans.i_cannot_delete_one_of_the_messages"))
-
-    if mode in ["ban", "dban"]:
-        await client.ban_chat_member(effective_chat_id(event), int(user_id))
-
-        if cb:
-            await event.delete()
-            reply_to = None
-        await client.send_message(
-            event.chat.id,
-            tr(
-                "bans.yep_has_banned",
-                target_html=target_html,
-                actor_html=actor_html,
-                yep_has_banned=r,
-            ),
-            parse_mode=ParseMode.HTML,
-            reply_parameters=ReplyParameters(message_id=reply_to) if reply_to else None,
-        )
-        return "BAN", user_id, name
-
-    elif mode in ["kick", "dkick"]:
-        await client.ban_chat_member(effective_chat_id(event), int(user_id))
-        await client.unban_chat_member(effective_chat_id(event), int(user_id))
-
-        if cb:
-            await event.delete()
-            reply_to = None
-        await client.send_message(
-            event.chat.id,
-            tr(
-                "bans.yep_has_kicked",
-                target_html=target_html,
-                actor_html=actor_html,
-                yep_has_kicked=r,
-            ),
-            parse_mode=ParseMode.HTML,
-            reply_parameters=ReplyParameters(message_id=reply_to) if reply_to else None,
-        )
-        return "KICK", user_id, name
-
-    elif mode == "tban":
-        if cb:
-            await event.delete()
-            reply_to = None
-        await client.ban_chat_member(
-            effective_chat_id(event),
-            int(user_id),
-            until_date=datetime.fromtimestamp(int(tt), UTC),
-        )
-        duration_text = get_time(max(0, int(tt) - int(time.time())))
-        await client.send_message(
-            event.chat.id,
-            tr(
-                "bans.yep_has_temporarily_banned",
-                target_html=target_html,
-                duration_text=duration_text,
-                actor_html=actor_html,
-                yep_has_temporarily=r,
-            ),
-            parse_mode=ParseMode.HTML,
-            reply_parameters=ReplyParameters(message_id=reply_to) if reply_to else None,
-        )
-        return "TEMP_BAN", user_id, name
-
-    elif mode == "unban":
-        if cb:
-            await event.delete()
-            reply_to = None
-        await client.unban_chat_member(effective_chat_id(event), int(user_id))
-
-        await client.send_message(
-            event.chat.id,
-            tr(
-                "bans.yep_can_join_group_again_they_were_unbanned",
-                target_html=target_html,
-                actor_html=actor_html,
-            ),
-            reply_parameters=ReplyParameters(message_id=reply_to) if reply_to else None,
-            parse_mode=ParseMode.HTML,
-        )
-        return "UNBAN", user_id, name
-
-    elif mode == "sban":
-        await client.ban_chat_member(effective_chat_id(event), int(user_id))
-
-    elif mode == "skick":
-        await client.ban_chat_member(effective_chat_id(event), int(user_id))
-        await client.unban_chat_member(effective_chat_id(event), int(user_id))
+            text += "\n" + tr("bans.i_cannot_delete_one_of_the_messages")
+    await client.send_message(
+        event.chat.id,
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_parameters=ReplyParameters(message_id=reply_to) if reply_to else None,
+        message_thread_id=event.message_thread_id,
+    )
+    return audit, user_id, name
 
 
 async def _ban_target(client, event, mode):
-    user, reason = await get_user_reason(event, allow_chats=True)
+    deleting = mode in {"dban", "dkick"}
+    if deleting and not event.reply_to_message_id:
+        await event.reply_text(tr("bans.you_have_to_reply_to_a_message"))
+        return None
+    user, reason = await resolve_target(event, allow_chats=True, reply_only=deleting)
     if not user:
         await event.reply_text(tr("errors.user_not_found"))
         return None
@@ -177,39 +124,42 @@ async def _ban_target(client, event, mode):
     if not isinstance(user, Chat) and not await can_restrict_member(event, user.id):
         await event.reply_text(tr("permissions.cannot_target_admin"))
         return None
-    if mode in {"dban", "dkick"} and not event.reply_to_message_id:
-        await event.reply_text(tr("bans.you_have_to_reply_to_a_message"))
-        return None
-    until = 0
+    if not isinstance(user, Chat) and mode in {"kick", "dkick", "skick", "unban"}:
+        member = await get_chat_member_cached(
+            client, effective_chat_id(event), user.id, fresh=True, strict=True, reuse=True
+        )
+        if mode == "unban":
+            if member is None or member.status != ChatMemberStatus.BANNED:
+                await event.reply_text(tr("bans.not_banned"))
+                return None
+        elif not member_is_present(member):
+            await event.reply_text(tr("bans.not_in_group"))
+            return None
+    until: datetime | None = None
     if mode == "tban":
-        until = await extract_time(event, reason)
-        if not until:
+        duration = (reason or "").split(None, 1)
+        if not duration:
             await event.reply_text(tr("bans.you_haven_t_specified_a_time_to"))
             return None
+        until = await time_converter(event, duration[0])
+        if until is None:
+            return None
+        reason = duration[1] if len(duration) == 2 else None
     return user.id, name or "User", reason or "", until
 
 
 async def _ban_command(client, event, mode):
     if not _is_group(event):
         return await event.reply_text(tr("errors.group_only"))
+    if mode == "unban" and effective_chat(event).type != ChatType.SUPERGROUP:
+        return await event.reply_text(tr("errors.supergroup_only"))
     if not await check_user(event, user_id=sender_id(event), privileges="can_restrict_members"):
         return
     target = await _ban_target(client, event, mode)
     if target is None:
         return
     user_id, name, reason, until = target
-    return await execute_operation(
-        client,
-        event,
-        user_id,
-        name,
-        mode,
-        reason,
-        until,
-        event.id,
-        actor_id=sender_id(event),
-        actor=actor_name(event),
-    )
+    return await execute_operation(client, event, user_id, name, mode, reason, until)
 
 
 @command("dban", chat_scope="group")
@@ -280,8 +230,8 @@ async def dnd(client, e):
         await e.reply_text(tr("bans.dnd_mode_has_been_turned_on"))
         return "DND_ACTIVE", None, None
     elif q in ["off", "no", "false"]:
-        await e.reply_text(tr("bans.dnd_mode_has_been_disabled"))
         await atomic_upsert(xdb.dnd, {"chat_id": effective_chat_id(e)}, {"$set": {"mode": False}})
+        await e.reply_text(tr("bans.dnd_mode_has_been_disabled"))
         return "DND_INACTIVE", None, None
     else:
         await e.reply_text(tr("bans.expected_true_false_got", expected_true_false=q))
@@ -299,8 +249,7 @@ async def dndtr(client, message):
         try:
             if not await can_restrict_member(message, user.id):
                 continue
-            await client.ban_chat_member(message.chat.id, user.id)
-            await client.unban_chat_member(message.chat.id, user.id)
+            await kick_member(client, message.chat.id, user.id, chat_type=message.chat.type)
         except (RPCError, RedisError, OSError):
             LOGGER.warning(
                 "DND failed to kick user %s in %s", user.id, message.chat.id, exc_info=True

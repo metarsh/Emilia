@@ -1,8 +1,11 @@
+from pyrogram.errors import MessageDeleteForbidden
+
 from Emilia.custom_filter import command
+from Emilia.locales import tr
 from Emilia.modules.warnings.warn import warn
 from Emilia.utils.chat_status import bot_has_permission, user_has_permission
 from Emilia.utils.decorators import anonadmin_checker, log_to_channel
-from Emilia.utils.get_user import get_text
+from Emilia.utils.get_user import resolve_target
 
 
 @command(["warn", "swarn"], chat_scope="group", allow_connected=True)
@@ -32,9 +35,9 @@ async def _addwarn(client, message):
     if mode == "dwarn" and not await bot_has_permission(message, privileges="can_delete_messages"):
         return
 
-    reason = get_text(message)
-    if not reason:
-        reason = None
+    user, reason = await resolve_target(message, reply_only=mode == "dwarn")
+    if user is None:
+        return await message.reply_text(tr("errors.user_not_found"))
 
     if mode == "dwarn":
         if message.reply_to_message:
@@ -44,10 +47,12 @@ async def _addwarn(client, message):
         message_id = message.id
         silent = True
 
-    warn_r, log_msg, info = await warn(client, message, reason, silent, warn_user=None)
+    warn_r, log_msg, info = await warn(client, message, reason, silent, target=user)
 
-    if warn_r:
-        if message_id is not None:
+    if warn_r and message_id is not None:
+        try:
             await client.delete_messages(chat_id=chat_id, message_ids=message_id)
+        except MessageDeleteForbidden:
+            await message.reply_text(tr("admin.message_delete_forbidden"))
     if info is not None:
         return log_msg, info.id, info.first_name

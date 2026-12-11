@@ -8,9 +8,9 @@ from Emilia.database.welcome import (
     GetCleanService,
     GetGoobye,
     GetGoodbyemessageOnOff,
-    isGoodbye,
 )
 from Emilia.utils.button_gen import button_markdown_parser
+from Emilia.utils.client_context import bot_id
 from Emilia.utils.decorators import leavemute
 from Emilia.utils.welcome_format import DefaultWelcomeFillings
 from Emilia.utils.welcome_sender import SendWelcomeMessage
@@ -28,23 +28,23 @@ async def cleannnnn(_, message: Message):
 @Client.on_chat_member_updated(filters.group, group=790)
 @leavemute
 async def goodbye_member(client: Client, message: ChatMemberUpdated):
-    if (
-        not message.new_chat_member
-        and message.old_chat_member.status
-        not in {ChatMemberStatus.BANNED, ChatMemberStatus.RESTRICTED}
-        and message.old_chat_member
-    ):
-        pass
-    else:
+    old, new = message.old_chat_member, message.new_chat_member
+    if not old or (new and new.status not in {ChatMemberStatus.LEFT, ChatMemberStatus.BANNED}):
+        return
+    if old.user.id == bot_id(client) or old.status in {
+        ChatMemberStatus.LEFT,
+        ChatMemberStatus.BANNED,
+    }:
         return
 
     chat_id = message.chat.id
-    user = message.old_chat_member.user if message.old_chat_member else message.from_user
+    user = old.user
     if not await GetGoodbyemessageOnOff(chat_id):
         return
     # If user set goodbye
-    if await isGoodbye(chat_id):
-        Content, Text, DataType = await GetGoobye(chat_id)
+    greeting = await GetGoobye(chat_id)
+    if greeting and greeting[1]:
+        Content, Text, DataType = greeting
         Text, buttons = button_markdown_parser(Text)
 
         # If Goodbye message has button greater than 0

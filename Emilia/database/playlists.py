@@ -564,13 +564,12 @@ async def _refresh_edges(playlist_id):
     )
 
 
-async def has_edge(playlist_id: str, user_id: int, kind: str) -> bool:
-    return (
-        await playlist_likes.find_one(
-            {"playlist_id": playlist_id, "user_id": user_id, "kind": kind}, {"_id": 1}
-        )
-        is not None
+async def get_viewer_edges(playlist_id: str, user_id: int) -> set[str]:
+    cursor = playlist_likes.find(
+        {"playlist_id": playlist_id, "user_id": user_id, "kind": {"$in": ["like", "save"]}},
+        {"_id": 0, "kind": 1},
     )
+    return {row["kind"] async for row in cursor}
 
 
 async def get_saved_playlists(user_id: int, skip: int = 0, limit: int = 50) -> list[dict[str, Any]]:
@@ -772,7 +771,7 @@ async def set_trending_scores(scores: dict[str, float]) -> None:
         await playlists.bulk_write(ops[chunk_start : chunk_start + 500], ordered=False)
 
 
-async def get_trending(limit: int = 20, skip: int = 0) -> list[dict[str, Any]]:
+async def _list_public(sort_field: str, limit: int, skip: int) -> list[dict[str, Any]]:
     skip, limit = _page(skip, limit)
     cursor = (
         playlists.find(
@@ -784,30 +783,19 @@ async def get_trending(limit: int = 20, skip: int = 0) -> list[dict[str, Any]]:
             },
             {"_id": 0},
         )
-        .sort([("trending_score", -1), ("playlist_id", 1)])
+        .sort([(sort_field, -1), ("playlist_id", 1)])
         .skip(skip)
         .limit(limit)
     )
     return await cursor.to_list(length=limit)
+
+
+async def get_trending(limit: int = 20, skip: int = 0) -> list[dict[str, Any]]:
+    return await _list_public("trending_score", limit, skip)
 
 
 async def get_recent(limit: int = 20, skip: int = 0) -> list[dict[str, Any]]:
-    skip, limit = _page(skip, limit)
-    cursor = (
-        playlists.find(
-            {
-                "access_mode": ACCESS_PUBLIC,
-                "banned": False,
-                "song_count": {"$gt": 0},
-                "deleting": {"$ne": True},
-            },
-            {"_id": 0},
-        )
-        .sort([("updated_at", -1), ("playlist_id", 1)])
-        .skip(skip)
-        .limit(limit)
-    )
-    return await cursor.to_list(length=limit)
+    return await _list_public("updated_at", limit, skip)
 
 
 async def search(query: str, limit: int = 20, skip: int = 0) -> list[dict[str, Any]]:

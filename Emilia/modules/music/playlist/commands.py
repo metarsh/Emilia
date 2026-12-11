@@ -1,11 +1,11 @@
 import asyncio
+from functools import partial
 
-import orjson
 from pyrogram import Client, filters
 from pyrogram.errors import MessageNotModified, RPCError
 from pyrogram.types import CallbackQuery, Message
 
-from Emilia.application import LOGGER, pgram, redis_client
+from Emilia.application import LOGGER, pgram
 from Emilia.config import Config
 from Emilia.custom_filter import auth, callbackquery, command, listen
 from Emilia.database import playlists as db
@@ -28,7 +28,13 @@ from Emilia.modules.music.playlist.utils import (
     sanitize_text,
     validate_title,
 )
-from Emilia.utils import cb_token
+from Emilia.services.playlist_prompts import (
+    _clear_pending,
+    _get_pending,
+    _set_pending,
+    _stash_track,
+    _stashed_track,
+)
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.errors import report_error
@@ -37,42 +43,6 @@ from Emilia.utils.get_user import resolve_peer_target
 from Emilia.utils.menu_guard import CallbackAccess, claim_tap, remember_menu
 from Emilia.utils.message_actor import message_actor
 from Emilia.utils.tasks import spawn
-
-_PENDING_TTL = 300  # a prompt the user ignored shouldn't capture their next
-# unrelated message ten minutes later
-
-
-def _pending_key(user_id: int) -> str:
-    return f"{Config.CACHE_NAMESPACE}:music:{Config.BOT_ID}:pl_pending:{user_id}"
-
-
-async def _set_pending(user_id: int, action: str, pid: str = "") -> None:
-    await redis_client.setex(
-        _pending_key(user_id),
-        _PENDING_TTL,
-        orjson.dumps({"action": action, "pid": pid}).decode(),
-    )
-
-
-async def _get_pending(user_id: int):
-    raw = await redis_client.get(_pending_key(user_id))
-    return orjson.loads(raw) if raw else None
-
-
-async def _clear_pending(user_id: int) -> None:
-    await redis_client.delete(_pending_key(user_id))
-
-
-async def _stash_track(track: dict, client, user_id, chat_id) -> str:
-    return await cb_token.stash(
-        track, ttl=_PENDING_TTL, client=client, user_id=user_id, chat_id=chat_id
-    )
-
-
-async def _stashed_track(token: str, client, query):
-    return await cb_token.unstash(
-        token, client=client, user_id=query.from_user.id, chat_id=query.message.chat.id
-    )
 
 
 async def send_menu(message: Message, text: str, markup=None) -> Message:
@@ -253,51 +223,26 @@ async def _h_lib(client, query, pid, arg):
     await query.answer()
 
 
-async def _h_trend(client, query, pid, arg):
-    page, _ = _split_page_arg(arg)
-    playlists = await plcore.get_trending(limit=ui.PAGE_SIZE, skip=page * ui.PAGE_SIZE)
-    text, markup = ui.render_discovery(playlists, page, "trend")
-    await _edit(query, text, markup)
-    await query.answer()
-
-
-async def _h_browse(client, query, pid, arg):
-    page, _ = _split_page_arg(arg)
-    playlists = await db.get_recent(limit=ui.PAGE_SIZE, skip=page * ui.PAGE_SIZE)
-    text, markup = ui.render_discovery(playlists, page, "browse")
-    await _edit(query, text, markup)
-    await query.answer()
-
-
-async def _h_saved(client, query, pid, arg):
-    page, _ = _split_page_arg(arg)
-    playlists = await db.get_saved_playlists(
-        query.from_user.id, skip=page * ui.PAGE_SIZE, limit=ui.PAGE_SIZE
-    )
-    text, markup = ui.render_discovery(playlists, page, "saved")
-    await _edit(query, text, markup)
-    await query.answer()
-
-
-async def _h_server(client, query, pid, arg):
-    if not query.message or query.message.chat.type.name == "PRIVATE":
-        return await query.answer(
-            tr("playlist.commands.only_works_inside_a_group"), show_alert=True
-        )
-    page, _ = _split_page_arg(arg)
-    playlists = await db.get_server_playlists(
-        query.message.chat.id, skip=page * ui.PAGE_SIZE, limit=ui.PAGE_SIZE
-    )
-    text, markup = ui.render_discovery(playlists, page, "server")
-    await _edit(query, text, markup)
-    await query.answer()
-
-
-async def _h_search(client, query, pid, arg):
+async def _h_discovery(client, query, pid, arg, *, kind):
     page, term = _split_page_arg(arg)
-    playlists = await db.search(term, limit=ui.PAGE_SIZE, skip=page * ui.PAGE_SIZE)
-    text, markup = ui.render_discovery(playlists, page, "search", term)
-    await _edit(query, text, markup)
+    pagination = {"limit": ui.PAGE_SIZE, "skip": page * ui.PAGE_SIZE}
+    if kind == "server":
+        if not query.message or query.message.chat.type.name == "PRIVATE":
+            return await query.answer(
+                tr("playlist.commands.only_works_inside_a_group"), show_alert=True
+            )
+        playlists = await db.get_server_playlists(query.message.chat.id, **pagination)
+    elif kind == "saved":
+        playlists = await db.get_saved_playlists(query.from_user.id, **pagination)
+    elif kind == "trend":
+        playlists = await plcore.get_trending(**pagination)
+    elif kind == "browse":
+        playlists = await db.get_recent(**pagination)
+    else:
+        playlists = await db.search(term, **pagination)
+    await _edit(
+        query, *ui.render_discovery(playlists, page, kind, term if kind == "search" else "")
+    )
     await query.answer()
 
 
@@ -334,27 +279,9 @@ async def _h_liked(client, query, pid, arg):
     await query.answer()
 
 
-async def _h_stats(client, query, pid, arg):
-    pl = await _load_viewable(query, pid)
-    if pl:
-        text, markup = ui.simple_view(await social.render_stats(pid), pid)
-        await _edit(query, text, markup)
-        await query.answer()
-
-
-async def _h_feed(client, query, pid, arg):
-    pl = await _load_viewable(query, pid)
-    if pl:
-        text, markup = ui.simple_view(await social.render_activity_feed(pid), pid)
-        await _edit(query, text, markup)
-        await query.answer()
-
-
-async def _h_lineage(client, query, pid, arg):
-    pl = await _load_viewable(query, pid)
-    if pl:
-        text, markup = ui.simple_view(await social.render_lineage(pid), pid)
-        await _edit(query, text, markup)
+async def _h_social_view(client, query, pid, arg, *, render):
+    if await _load_viewable(query, pid):
+        await _edit(query, *ui.simple_view(await render(pid), pid))
         await query.answer()
 
 
@@ -1238,18 +1165,18 @@ async def _find_live_track(chat_id: int, video_id: str):
 _ROUTES = {
     "root": _h_root,
     "lib": _h_lib,
-    "trend": _h_trend,
-    "browse": _h_browse,
-    "saved": _h_saved,
-    "server": _h_server,
-    "search": _h_search,
+    "trend": partial(_h_discovery, kind="trend"),
+    "browse": partial(_h_discovery, kind="browse"),
+    "saved": partial(_h_discovery, kind="saved"),
+    "server": partial(_h_discovery, kind="server"),
+    "search": partial(_h_discovery, kind="search"),
     "view": _h_view,
     "more": _h_more,
     "manage": _h_manage,
     "liked": _h_liked,
-    "stats": _h_stats,
-    "feed": _h_feed,
-    "lineage": _h_lineage,
+    "stats": partial(_h_social_view, render=social.render_stats),
+    "feed": partial(_h_social_view, render=social.render_activity_feed),
+    "lineage": partial(_h_social_view, render=social.render_lineage),
     "like": _h_like,
     "save": _h_save,
     "fork": _h_fork,

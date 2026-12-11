@@ -1,9 +1,11 @@
 import re
 import secrets
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 
 from Emilia.application import db
 from Emilia.locales import tr
+from Emilia.services.mutations import mutation_claim
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.tasks import finish_cleanup
 
@@ -35,7 +37,6 @@ async def from_link(client, message, payload):
         return None
     query = {
         "bot_id": bot_id(client),
-        "user_id": message.from_user.id,
         "token": token,
         "expires_at": {"$gt": datetime.now(UTC)},
     }
@@ -44,6 +45,9 @@ async def from_link(client, message, payload):
     challenge = await db.captcha_challenges.find_one(query)
     if not challenge:
         await message.reply(tr("captcha.expired_prompt"))
+        return None
+    if challenge["user_id"] != message.from_user.id:
+        await message.reply(tr("text_captcha.this_wasn_t_for_you"))
         return None
     if challenge["claimed"]:
         await message.reply(tr("captcha.processing"))
@@ -124,19 +128,29 @@ async def bind_prompt(challenge, message, *, stage=None, **changes):
     return True
 
 
-async def bind_welcome(challenge, message):
-    if await bind_prompt(challenge, message, welcome_id=message.id):
-        return True
-    # A private challenge may already be open; only attach the welcome ID.
-    result = await db.captcha_challenges.update_one(
-        {
-            "_id": challenge["_id"],
-            "token": challenge["token"],
-            "expires_at": {"$gt": datetime.now(UTC)},
-        },
-        {"$set": {"welcome_id": message.id}},
-    )
-    return bool(result.matched_count)
+async def publish_prompt(challenge, message, markup, **changes):
+    previous = challenge.copy()
+    if not await bind_prompt(challenge, message, **changes):
+        return False
+    try:
+        await message.edit_reply_markup(markup)
+    except BaseException:
+        # Keep the previous prompt usable if Telegram rejects the new keyboard.
+        # The state selector prevents reverting a challenge already being consumed.
+        fields = set(changes) | {"prompt_chat_id", "prompt_message_id", "claimed"}
+        previous_fields = {key: previous[key] for key in fields if key in previous}
+        new_fields = dict.fromkeys(fields - previous.keys(), "")
+        rollback = {"$set": previous_fields}
+        if new_fields:
+            rollback["$unset"] = new_fields
+        result = await finish_cleanup(
+            db.captcha_challenges.update_one(_state(challenge, False), rollback)
+        )
+        if result.matched_count:
+            challenge.clear()
+            challenge.update(previous)
+        raise
+    return True
 
 
 async def pending_welcome(client, chat_id, message_id):
@@ -198,6 +212,17 @@ async def from_callback(client, query, token, stages):
         else None
     )
     if not challenge:
+        if query.from_user and await db.captcha_challenges.find_one(
+            {
+                "bot_id": bot_id(client),
+                "token": token,
+                "user_id": {"$ne": query.from_user.id},
+                "expires_at": {"$gt": datetime.now(UTC)},
+            },
+            {"_id": 1},
+        ):
+            await query.answer(tr("button_captcha.this_button_isn_t_made_for_you"), show_alert=True)
+            return None
         await query.answer(tr("captcha.expired_prompt"), show_alert=True)
         return None
     if challenge["claimed"]:
@@ -238,22 +263,34 @@ async def invalidate(client, chat_id, user_id):
     await db.captcha_challenges.delete_one({"_id": _key(client, chat_id, user_id)})
 
 
+def member_restriction_claim(chat_id, user_id):
+    return mutation_claim(db.workflow_claims, f"member-restriction:{chat_id}:{user_id}")
+
+
 async def complete(client, challenge, *, claimed=False):
     from Emilia.modules.greetings.utils.actions import passedAction
 
     if not claimed and not await claim(challenge):
         return False
     try:
-        await passedAction(
-            client,
-            challenge["chat_id"],
-            challenge["user_id"],
-            challenge["welcome_id"],
-            source=challenge["source"],
-            challenge=challenge,
+        guard = (
+            member_restriction_claim(challenge["chat_id"], challenge["user_id"])
+            if challenge["source"] == "member"
+            else nullcontext()
         )
+        async with guard:
+            if not await is_current(challenge):
+                return False
+            await passedAction(
+                client,
+                challenge["chat_id"],
+                challenge["user_id"],
+                challenge["welcome_id"],
+                source=challenge["source"],
+                challenge=challenge,
+            )
+            await remove(challenge)
     except BaseException:
         await finish_cleanup(release(challenge))
         raise
-    await remove(challenge)
     return True

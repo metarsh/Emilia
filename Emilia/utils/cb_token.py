@@ -1,8 +1,8 @@
 import secrets
-
-import orjson
+from json import JSONDecodeError
 
 from Emilia.application import redis_client
+from Emilia.utils.json_codec import decode_json, encode_json
 from Emilia.utils.menu_guard import bot_namespace
 
 
@@ -17,7 +17,7 @@ async def stash(
     }
     binding["bot"] = bot_namespace(client)
     record = {"binding": binding, "payload": payload}
-    await redis_client.set(f"cbt:{token}", orjson.dumps(record).decode(), ex=ttl)
+    await redis_client.set(f"cbt:{token}", encode_json(record), ex=ttl)
     return token
 
 
@@ -30,8 +30,8 @@ async def unstash(
     if not raw:
         return None
     try:
-        data = orjson.loads(raw)
-    except orjson.JSONDecodeError:
+        data = decode_json(raw)
+    except JSONDecodeError:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("binding"), dict):
         return None

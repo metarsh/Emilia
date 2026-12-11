@@ -1,6 +1,7 @@
 import asyncio
+import logging
 
-from pyrogram.errors import FloodWait
+from pyrogram.errors import ChannelPrivate, FloodWait
 
 from Emilia.config import Config
 from Emilia.custom_filter import command, listen
@@ -8,8 +9,17 @@ from Emilia.locales import tr
 from Emilia.utils.chat_status import is_user_admin
 from Emilia.utils.command_policy import check_chat_scope, enforce_rate_limit
 
+LOGGER = logging.getLogger(__name__)
+
 
 async def _mentionall(client, message):
+    try:
+        await _send_mentions(client, message)
+    except ChannelPrivate:
+        LOGGER.info("Stopped mentions because chat %s is unavailable", message.chat.id)
+
+
+async def _send_mentions(client, message):
     if not await is_user_admin(
         message, user_id=message.from_user.id if message.from_user else None, silent=False
     ):

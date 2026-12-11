@@ -1,13 +1,7 @@
-import asyncio
 from datetime import datetime
-from io import BytesIO
 
 from pyrogram import Client, filters
-from pyrogram.enums import ButtonStyle, ChatType
-from pyrogram.errors import ChannelInvalid as ci
-from pyrogram.errors import ChannelPrivate as cp
-from pyrogram.errors import FloodWait as fw
-from pyrogram.errors import PeerIdInvalid as pi
+from pyrogram.enums import ButtonStyle, ChatType, ParseMode
 from pyrogram.types import (
     CallbackQuery,
     ChatAdministratorRights,
@@ -26,10 +20,13 @@ from Emilia.custom_filter import callbackquery, command, listen
 from Emilia.database.common import atomic_upsert
 from Emilia.locales import tr
 from Emilia.locales.help import ANIME_HELP, HELP_PAGES, HelpPage
+from Emilia.services.anime_maintenance import apply_cleanup, cleanup_candidates
 from Emilia.utils.allowlist import is_telegram_invite_url
 from Emilia.utils.anime import AUTH_USERS, get_user_from_channel
+from Emilia.utils.cb_token import stash, unstash
 from Emilia.utils.chat_status import has_chat_permission
 from Emilia.utils.client_context import bot_username
+from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.forward_origin import fwd_chat
 from Emilia.utils.get_user import normalize_peer
@@ -41,8 +38,6 @@ from Emilia.utils.operator import evaluate_command, operator_only, terminal_comm
 USERS = db["USERS"]
 CHATS = db.chats
 SFW_GROUPS = db["SFW_GROUPS"]
-AG = db["AIRING_GROUPS"]
-HD_GRPS = db["HEADLINES_GROUPS"]
 MAL_HD_GRPS = db["MAL_HEADLINES_GROUPS"]
 SP_GRPS = db["SUBSPLEASE_GROUPS"]
 CC = db["CONNECTED_CHANNELS"]
@@ -51,69 +46,35 @@ CC = db["CONNECTED_CHANNELS"]
 @command("anidbcleanup", chat_scope="private", access="developer")
 @operator_only
 async def db_cleanup(client: Client, message: Message):
-    count = 0
-    entries = ""
-    st = datetime.now()
-    x = await message.reply_text(tr("anime.bot.starting_database_cleanup_in_5_seconds"))
-    et = datetime.now()
-    pt = (et - st).microseconds / 1000
-    await asyncio.sleep(5)
-    await x.edit_text(tr("anime.bot.checking_1st_collection"))
-    async for i in CHATS.find():
-        await asyncio.sleep(2)
-        try:
-            await client.get_chat(i["chat_id"])
-        except (cp, ci, pi):
-            count += 1
-            entries += str(await CHATS.find_one({"chat_id": i["chat_id"]})) + "\n\n"
-            await CHATS.find_one_and_delete({"chat_id": i["chat_id"]})
-            await SFW_GROUPS.find_one_and_delete({"id": i["chat_id"]})
-            await AG.find_one_and_delete({"_id": i["chat_id"]})
-            await HD_GRPS.find_one_and_delete({"_id": i["chat_id"]})
-            await SP_GRPS.find_one_and_delete({"_id": i["chat_id"]})
-        except fw as error:
-            await asyncio.sleep(error.value)
-    await asyncio.sleep(5)
-    await x.edit_text(tr("anime.bot.checking_2nd_collection"))
-    async for i in AUTH_USERS.find({"id": {"$type": ["int", "long"]}}):
-        await asyncio.sleep(2)
-        try:
-            await client.get_users(i["id"])
-        except pi:
-            count += 1
-            entries += str(await AUTH_USERS.find_one({"id": i["id"]})) + "\n\n"
-            await AUTH_USERS.find_one_and_delete({"id": i["id"]})
-        except fw as error:
-            await asyncio.sleep(error.value)
-    await asyncio.sleep(5)
+    args = (message.text or "").split()[1:]
+    binding = {"client": client, "user_id": message.from_user.id, "chat_id": message.chat.id}
+    if len(args) == 2 and args[0] == "confirm":
+        token = args[1]
+        record = await unstash(token, **binding)
+        if (
+            not isinstance(record, dict)
+            or record.get("action") != "anime_cleanup"
+            or await unstash(token, consume=True, **binding) is None
+        ):
+            return await message.reply_text(tr("anime.bot.cleanup_expired"))
+        removed, archive = await apply_cleanup(client, record["candidates"])
+        return await message.reply_text(
+            tr("anime.bot.cleanup_result", removed=removed, archive=archive)
+        )
 
-    nosgrps = await CHATS.estimated_document_count()
-    nossgrps = await SFW_GROUPS.estimated_document_count()
-    nosauus = await AUTH_USERS.estimated_document_count()
-    if count == 0:
-        msg = tr(
-            "anime.bot.database_seems_accurate_no_changes_made_groups_sfw",
-            groups=nosgrps,
-            sfw_groups=nossgrps,
-            authorized_users=nosauus,
-            ping=pt,
+    after = args[1] if len(args) == 2 and args[0] == "next" else ""
+    if args and not after:
+        return await reply_usage(message)
+    candidates, following = await cleanup_candidates(client, after=after)
+    text = tr("anime.bot.cleanup_empty")
+    if candidates:
+        token = await stash(
+            {"action": "anime_cleanup", "candidates": candidates}, ttl=900, **binding
         )
-    else:
-        msg = tr(
-            "anime.bot.entries_removed_from_database_new_data_groups_sfw",
-            removed_count=count,
-            groups=nosgrps,
-            sfw_groups=nossgrps,
-            authorized_users=nosauus,
-            ping=pt,
-        )
-        if len(entries) > 4095:
-            document = BytesIO(entries.encode())
-            document.name = "removed-records.txt"
-            await x.reply_document(document)
-        else:
-            await x.reply_text(entries)
-    await x.edit_text(msg)
+        text = tr("anime.bot.cleanup_preview", chats=", ".join(candidates), token=token)
+    if following:
+        text += tr("anime.bot.cleanup_next", cursor=following)
+    return await message.reply_text(text, parse_mode=ParseMode.DISABLED)
 
 
 @command("anihelp", disable=True)

@@ -11,10 +11,12 @@ from Emilia.application import LOGGER, db
 from Emilia.config import Config
 from Emilia.database.common import atomic_find_one_and_update, atomic_upsert
 from Emilia.services.mutations import mutation_claim
+from Emilia.utils.cache import SimpleCache
 
 users_collection = db.chatlevels
 first_name = db.first_name
 level = db.onofflevel
+level_settings_cache = SimpleCache(default_ttl=120, namespace="levels_settings_v2")
 
 
 async def award_message_points(user_id, chat_id, multiplier=1.0, *, now=None):

@@ -5,7 +5,7 @@ from typing import Any
 
 from pymongo.errors import PyMongoError
 from pyrogram import Client, filters
-from pyrogram.enums import ChatType, ParseMode
+from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, PeerIdInvalid, RPCError, UserIsBlocked
 from pyrogram.types import (
     CallbackQuery,
@@ -26,6 +26,7 @@ from Emilia.utils.chat_context import effective_chat_id
 from Emilia.utils.chat_status import has_chat_permission, is_user_admin, permission_denied
 from Emilia.utils.client_context import bot_username
 from Emilia.utils.command_help import reply_usage
+from Emilia.utils.command_policy import enforce_rate_limit
 from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.errors import report_error, telegram_error_text
 from Emilia.utils.menu_guard import CallbackAccess
@@ -58,20 +59,16 @@ def _clean_markdown(text: str) -> str:
 async def _search_channels(
     client: Client, channels: list[dict[str, Any]], query: str
 ) -> list[dict[str, Any]]:
-    results: list[dict[str, Any]] = []
-
     async def _search_one(ch: dict[str, Any]):
         cid = ch.get("id")
         title = _clean_markdown(ch.get("title", "Channel"))
         if not cid:
-            return
+            return []
 
+        results = []
         async with SEARCH_SEMAPHORE:
             try:
-                channel = await client.get_chat(cid)
-                if channel.type != ChatType.CHANNEL:
-                    return
-                async for msg in client.search_messages(chat_id=channel.id, query=query, limit=4):
+                async for msg in client.search_messages(chat_id=cid, query=query, limit=4):
                     if not msg.link:
                         continue
                     media = msg.document or msg.video or msg.audio or msg.photo or msg.animation
@@ -82,9 +79,10 @@ async def _search_channels(
                     results.append({"name": cleaned_name, "title": title, "url": msg.link})
             except (RPCError, OSError) as e:
                 LOGGER.debug(f"Channel search failed for {cid}: {e}")
+        return results
 
-    await asyncio.gather(*[_search_one(c) for c in channels], return_exceptions=True)
-    return results
+    batches = await asyncio.gather(*(_search_one(channel) for channel in channels))
+    return [match for batch in batches for match in batch]
 
 
 def _render_search_results(
@@ -367,14 +365,16 @@ async def _handle_req(client: Client, message: Message, query: str):
             tr("requests.request_already_active_req_added_subscribers", num=doc["num"]),
             reply_markup=markup,
         )
+    delivered = False
     try:
         adm_text, adm_markup = _render_req_card(doc, is_admin=True, client=client)
-        await client.send_message(
+        card = await client.send_message(
             req_ch,
             adm_text,
             reply_markup=adm_markup,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
+        delivered = card is not None
     except (RPCError, OSError) as e:
         LOGGER.warning(f"Failed to post to request channel {req_ch}: {e}")
         await report_error(
@@ -382,31 +382,46 @@ async def _handle_req(client: Client, message: Message, query: str):
         )
 
     user_text, user_markup = _render_req_card(doc, client=client)
+    if not delivered:
+        user_text += "\n\n" + tr("requests.saved_admin_notification_failed")
     await message.reply(user_text, reply_markup=user_markup)
 
 
-@command(["req", "request", "searchreq"], disable=True, allow_connected=True, chat_scope="group")
+@command(
+    ["req", "request", "searchreq"],
+    disable=True,
+    allow_connected=True,
+    chat_scope="group",
+    rate_limit=None,
+)
 async def req_cmd(client: Client, message: Message):
-    if len(message.command) < 2:
-        reply = message.reply_to_message
-        query = (reply.text or reply.caption) if reply else None
-        if not query:
-            await reply_usage(message)
-            return
-    else:
-        query = message.text.split(None, 1)[1]
-    await _handle_req(client, message, query)
+    return await _request_command(client, message)
 
 
-@command(["req", "request"], prefixes="#", disable=True, allow_connected=True, chat_scope="group")
+@command(
+    ["req", "request"],
+    prefixes="#",
+    disable=True,
+    allow_connected=True,
+    chat_scope="group",
+    rate_limit=None,
+)
 async def req_hashtag(client: Client, message: Message):
-    match = message.matches[0] if message.matches else None
-    query = match.group(1) if match else None
-    if not query:
-        reply = message.reply_to_message
-        query = (reply.text or reply.caption) if reply else None
-    if query:
-        await _handle_req(client, message, query.strip())
+    return await _request_command(client, message)
+
+
+async def _request_command(client, message):
+    if not await enforce_rate_limit(
+        client, message, f"{__name__}.submit", Config.RATE_LIMIT_GENERAL
+    ):
+        return
+    content = (message.text or message.caption or "").split(None, 1)
+    reply = message.reply_to_message
+    reply_content = (reply.text or reply.caption) if reply else None
+    query = content[1] if len(content) == 2 else reply_content
+    if not query or not query.strip():
+        return await reply_usage(message)
+    return await _handle_req(client, message, query)
 
 
 @command(["reqs", "myrequests", "requests"], disable=True)
@@ -684,20 +699,21 @@ async def req_done_cmd(client: Client, message: Message):
             post_url = f"https://t.me/{message.chat.username}"
 
     upd = await rdb.update_request_status(doc["num"], "completed", post_url=post_url)
-    if upd:
-        _broadcast_update(client, upd)
-        subs = len(upd.get("subscribers", []))
-        clean_q = _clean_markdown(upd.get("query", ""))
-        link_str = tr("requests.post_open_link", post_url=post_url) if post_url else ""
-        await message.reply(
-            tr(
-                "requests.request_completed_req_content_notified_subscriber_s_pm",
-                num=upd["num"],
-                clean_q=clean_q,
-                link_str=link_str,
-                subs=subs,
-            )
+    if upd is None:
+        return await message.reply(tr("requests.status_already_changed"))
+    _broadcast_update(client, upd)
+    subs = len(upd.get("subscribers", []))
+    clean_q = _clean_markdown(upd.get("query", ""))
+    link_str = tr("requests.post_open_link", post_url=post_url) if post_url else ""
+    await message.reply(
+        tr(
+            "requests.request_completed_req_content_notified_subscriber_s_pm",
+            num=upd["num"],
+            clean_q=clean_q,
+            link_str=link_str,
+            subs=subs,
         )
+    )
 
 
 @command(
@@ -729,19 +745,20 @@ async def req_reject_cmd(client: Client, message: Message):
         return await message.reply(tr("permissions.request_admin_required"))
 
     upd = await rdb.update_request_status(doc["num"], "rejected", reason=reason)
-    if upd:
-        _broadcast_update(client, upd)
-        subs = len(upd.get("subscribers", []))
-        clean_q = _clean_markdown(upd.get("query", ""))
-        await message.reply(
-            tr(
-                "requests.request_rejected_req_content_reason_notified_subscriber_s",
-                num=upd["num"],
-                clean_q=clean_q,
-                reason=reason,
-                subs=subs,
-            )
+    if upd is None:
+        return await message.reply(tr("requests.status_already_changed"))
+    _broadcast_update(client, upd)
+    subs = len(upd.get("subscribers", []))
+    clean_q = _clean_markdown(upd.get("query", ""))
+    await message.reply(
+        tr(
+            "requests.request_rejected_req_content_reason_notified_subscriber_s",
+            num=upd["num"],
+            clean_q=clean_q,
+            reason=reason,
+            subs=subs,
         )
+    )
 
 
 @callbackquery(
@@ -802,6 +819,8 @@ async def cb_admin_action(client: Client, query: CallbackQuery):
             post_url = f"https://t.me/{query.message.chat.username}"
 
         upd = await rdb.update_request_status(doc["num"], "completed", post_url=post_url)
+        if upd is None:
+            return await query.answer(tr("requests.status_already_changed"), show_alert=True)
         await query.answer(
             tr("requests.marked_completed_notifying_subscribers_in_pm"),
             show_alert=False,
@@ -810,14 +829,15 @@ async def cb_admin_action(client: Client, query: CallbackQuery):
         upd = await rdb.update_request_status(
             doc["num"], "rejected", reason=tr("requests.rejected_admin")
         )
+        if upd is None:
+            return await query.answer(tr("requests.status_already_changed"), show_alert=True)
         await query.answer(tr("requests.request_rejected"), show_alert=False)
 
-    if upd:
-        text, _ = _render_req_card(upd, is_admin=True, client=client)
-        try:
-            await query.message.edit_text(
-                text, link_preview_options=LinkPreviewOptions(is_disabled=True)
-            )
-        except (RPCError, OSError):
-            pass
-        _broadcast_update(client, upd)
+    text, _ = _render_req_card(upd, is_admin=True, client=client)
+    try:
+        await query.message.edit_text(
+            text, link_preview_options=LinkPreviewOptions(is_disabled=True)
+        )
+    except (RPCError, OSError):
+        pass
+    _broadcast_update(client, upd)

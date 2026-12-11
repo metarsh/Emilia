@@ -1,9 +1,14 @@
+import asyncio
 import logging
 import time
+from bisect import bisect_left
+from collections import Counter
 from datetime import UTC, datetime, timedelta
+from threading import Lock
+
+from redis.exceptions import RedisError
 
 from Emilia.application import redis_client
-from Emilia.config import Config
 
 PROCESS_START = time.time()
 
@@ -12,6 +17,22 @@ _PREFIX = "metrics"
 _DAY_TTL = 40 * 86400
 
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
+_COMMAND_BUFFER_LIMIT = 10_000
+_pending_commands: Counter[tuple[str, str]] = Counter()
+_pending_total = 0
+_dropped_commands = 0
+_log_counts = Counter()
+_log_lock = Lock()
+_last_failure = float("-inf")
+LOGGER = logging.getLogger(__name__)
+_LATENCY_MS = (5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 15_000, 60_000)
+_RPC_COUNTS = (0, 1, 2, 4, 8, 16, 32, 64, 128)
+_request_histograms = {
+    "handler_ms": (_LATENCY_MS, Counter()),
+    "first_reply_ms": (_LATENCY_MS, Counter()),
+    "callback_ack_ms": (_LATENCY_MS, Counter()),
+    "telegram_rpc_count": (_RPC_COUNTS, Counter()),
+}
 
 
 def _today_key() -> str:
@@ -26,16 +47,87 @@ def _day_keys(n: int) -> list[str]:
 # Command usage (async write path)
 
 
-async def track_command(command: str) -> None:
+def track_command(command: str) -> None:
+    global _pending_total, _dropped_commands
     if not command:
         return
-    day = _today_key()
+    if _pending_total >= _COMMAND_BUFFER_LIMIT:
+        _dropped_commands += 1
+        return
+    _pending_commands[_today_key(), command] += 1
+    _pending_total += 1
+
+
+def observe_request(handler_ms, timing) -> None:
+    for name, value in {"handler_ms": handler_ms, **timing}.items():
+        if name not in _request_histograms or value is None:
+            continue
+        limits, counts = _request_histograms[name]
+        counts[bisect_left(limits, value)] += 1
+
+
+def take_request_percentiles():
+    results = {}
+    for name, (limits, counts) in _request_histograms.items():
+        if not counts:
+            continue
+        size = sum(counts.values())
+        ranks = [(size * percentile + 99) // 100 for percentile in (50, 95, 99)]
+        percentiles = []
+        seen = 0
+        for bucket in sorted(counts):
+            seen += counts[bucket]
+            while ranks and seen >= ranks[0]:
+                ranks.pop(0)
+                percentiles.append(limits[bucket] if bucket < len(limits) else None)
+        results[name] = dict(zip(("p50", "p95", "p99"), percentiles, strict=True)) | {"n": size}
+        counts.clear()
+    return results
+
+
+async def flush_metrics() -> None:
+    global _pending_commands, _pending_total, _dropped_commands, _last_failure
+    with _log_lock:
+        logs = _log_counts.copy()
+        _log_counts.clear()
+    if not _pending_total and not logs:
+        return
+    pending, total, overflow = _pending_commands, _pending_total, _dropped_commands
+    _pending_commands, _pending_total, _dropped_commands = Counter(), 0, 0
     pipe = redis_client.pipeline(transaction=True)
-    pipe.incr(f"{_PREFIX}:cmd:total")
-    pipe.hincrby(f"{_PREFIX}:cmd:count", command, 1)
-    pipe.hincrby(f"{_PREFIX}:cmd:day:{day}", command, 1)
-    pipe.expire(f"{_PREFIX}:cmd:day:{day}", _DAY_TTL)
-    await pipe.execute()
+    if total:
+        pipe.incrby(f"{_PREFIX}:cmd:total", total)
+    for (day, command), count in pending.items():
+        pipe.hincrby(f"{_PREFIX}:cmd:count", command, count)
+        pipe.hincrby(f"{_PREFIX}:cmd:day:{day}", command, count)
+    for day in {day for day, _ in pending}:
+        pipe.expire(f"{_PREFIX}:cmd:day:{day}", _DAY_TTL)
+    for (day, level), count in logs.items():
+        pipe.incrby(f"{_PREFIX}:log:{level}", count)
+        pipe.hincrby(f"{_PREFIX}:log:day:{day}", level, count)
+    for day in {day for day, _ in logs}:
+        pipe.expire(f"{_PREFIX}:log:day:{day}", _DAY_TTL)
+    try:
+        await pipe.execute()
+    except RedisError:
+        now = time.monotonic()
+        if now - _last_failure >= 60:
+            _last_failure = now
+            LOGGER.warning(
+                "Redis metrics batch unavailable (commands=%s, logs=%s)",
+                total + overflow,
+                sum(logs.values()),
+                extra={"metric_sink_failure": True},
+            )
+    else:
+        if overflow:
+            LOGGER.warning("Command metrics buffer full (dropped=%s)", overflow)
+
+
+async def flush_metrics_loop():
+    while True:
+        await asyncio.sleep(1)
+        await flush_metrics()
 
 
 async def total_commands() -> int:
@@ -72,48 +164,12 @@ async def log_counts_days(n: int) -> dict[str, int]:
     return out
 
 
-_sync_redis = None
-
-
-def _get_sync_redis():
-    global _sync_redis
-    if _sync_redis is None:
-        import redis as _redis_sync
-        from redis.backoff import NoBackoff
-        from redis.retry import Retry
-
-        _sync_redis = _redis_sync.from_url(
-            Config.REDIS_URL,
-            password=Config.REDIS_PASSWORD,
-            decode_responses=True,
-            socket_connect_timeout=0.25,
-            socket_timeout=0.25,
-            max_connections=1,
-            retry=Retry(NoBackoff(), 0),
-        )
-    return _sync_redis
-
-
 class MetricsLogHandler(logging.Handler):
     def __init__(self):
         super().__init__(level=logging.WARNING)
 
-    def close(self):
-        global _sync_redis
-        connection, _sync_redis = _sync_redis, None
-        try:
-            if connection is not None:
-                connection.close()
-        finally:
-            super().close()
-
     def emit(self, record: logging.LogRecord) -> None:
-        lvl = record.levelname
-        if lvl not in _LEVELS:
+        if record.levelname not in _LEVELS or getattr(record, "metric_sink_failure", False):
             return
-        day = _today_key()
-        pipe = _get_sync_redis().pipeline(transaction=True)
-        pipe.incr(f"{_PREFIX}:log:{lvl}")
-        pipe.hincrby(f"{_PREFIX}:log:day:{day}", lvl, 1)
-        pipe.expire(f"{_PREFIX}:log:day:{day}", _DAY_TTL)
-        pipe.execute()
+        with _log_lock:
+            _log_counts[_today_key(), record.levelname] += 1

@@ -319,3 +319,7 @@ async def shutdown_clones() -> None:
             {"lease.owner": _INSTANCE, "_id": {"$nin": active}, "status": "deleting"},
             {"$unset": {"lease": ""}},
         )
+
+
+async def get_clone_info_by_bot_id(bot_id):
+    return await db.clone.find_one({"_id": bot_id}, {"owner_id": 1, "status": 1})

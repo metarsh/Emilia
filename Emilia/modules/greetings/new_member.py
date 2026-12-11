@@ -1,7 +1,7 @@
 from pymongo.errors import PyMongoError
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus
-from pyrogram.errors import RPCError
+from pyrogram.errors import MessageDeleteForbidden, RPCError
 from pyrogram.types import ChatMemberUpdated, InlineKeyboardMarkup
 from redis.exceptions import RedisError
 
@@ -14,7 +14,6 @@ from Emilia.database.welcome import (
     GetWelcomemessageOnOff,
     SetCleanWelcomeMessage,
     get_captcha_policy,
-    isWelcome,
 )
 from Emilia.locales import tr
 from Emilia.modules.greetings.captcha import button_captcha, text_captcha
@@ -29,6 +28,7 @@ from Emilia.utils.logging import log_bot_join
 from Emilia.utils.restrictions import restrict_member
 from Emilia.utils.welcome_format import DefaultWelcomeFillings
 from Emilia.utils.welcome_sender import SendWelcomeMessage
+from Emilia.utils.write_guard import MUTED_CHAT_ERRORS
 
 
 @Client.on_chat_member_updated(filters.group, group=690)
@@ -63,6 +63,8 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
             ):
                 try:
                     await client.delete_messages(chat_id=chat_id, message_ids=CleanWelcomeMessageID)
+                except MessageDeleteForbidden:
+                    LOGGER.info("Cannot delete the previous welcome message in %s", chat_id)
                 except (RPCError, OSError) as e:
                     LOGGER.error(f"[Welcome Debug] Failed to delete old welcome message: {e}")
 
@@ -142,14 +144,14 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
 
         if not await GetWelcomemessageOnOff(chat_id):
             if CaptchaButton:
-                await _send_captcha_prompt(client, chat_id, user_id, CaptchaButton, challenge)
+                await _send_captcha_prompt(client, chat_id, CaptchaButton, challenge)
             return
         try:
-            if await isWelcome(chat_id):
-                Content, Text, DataType = await GetWelcome(chat_id)
+            greeting = await GetWelcome(chat_id)
+            if greeting and greeting[1]:
+                Content, Text, DataType = greeting
                 Text, buttons = button_markdown_parser(Text)
-                rows = buttons + (CaptchaButton or [])
-                reply_markup = InlineKeyboardMarkup(rows) if rows else None
+                reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
                 WelcomeSentMessage = await SendWelcomeMessage(
                     client,
                     message,
@@ -161,34 +163,36 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
                 )
             else:
                 Text = await DefaultWelcomeFillings(message, DEFAUT_WELCOME, NewUserJson)
-                reply_markup = InlineKeyboardMarkup(CaptchaButton) if CaptchaButton else None
-                WelcomeSentMessage = await client.send_message(
-                    chat_id=chat_id, text=Text, reply_markup=reply_markup
-                )
+                WelcomeSentMessage = await client.send_message(chat_id=chat_id, text=Text)
             if WelcomeSentMessage is None:
                 raise RuntimeError("The welcome message was not sent")
+        except MUTED_CHAT_ERRORS:
+            return
         except Exception as e:
             LOGGER.error(f"[Welcome Debug] Failed to send welcome message: {e}")
             if CaptchaButton:
-                await _send_captcha_prompt(client, chat_id, user_id, CaptchaButton, challenge)
+                await _send_captcha_prompt(client, chat_id, CaptchaButton, challenge)
             return
-        await SetNewMemMessageIDs(client, chat_id, user_id, WelcomeSentMessage, challenge=challenge)
+        await SetNewMemMessageIDs(
+            chat_id, WelcomeSentMessage, challenge=challenge, buttons=CaptchaButton
+        )
+    except MUTED_CHAT_ERRORS:
+        return
     except Exception as e:
         LOGGER.error(f"[Welcome Debug] Unexpected error in NewMemeber: {e}")
 
 
-async def _send_captcha_prompt(client, chat_id, user_id, buttons, challenge):
-    sent = await client.send_message(
-        chat_id, tr("captcha.member_prompt"), reply_markup=InlineKeyboardMarkup(buttons)
-    )
-    await SetNewMemMessageIDs(client, chat_id, user_id, sent, challenge=challenge)
+async def _send_captcha_prompt(client, chat_id, buttons, challenge):
+    sent = await client.send_message(chat_id, tr("captcha.member_prompt"))
+    await SetNewMemMessageIDs(chat_id, sent, challenge=challenge, buttons=buttons)
 
 
-async def SetNewMemMessageIDs(client, chat_id, user_id, sent, *, challenge=None):
-    if challenge:
-        if not await captcha.bind_welcome(challenge, sent):
-            from Emilia.modules.greetings.utils.actions import remove_captcha_button
-
-            await remove_captcha_button(client, chat_id, sent.id, challenge["token"])
+async def SetNewMemMessageIDs(chat_id, sent, *, challenge=None, buttons=None):
+    if challenge and buttons:
+        markup = sent.reply_markup
+        rows = (markup.inline_keyboard if isinstance(markup, InlineKeyboardMarkup) else []) or []
+        await captcha.publish_prompt(
+            challenge, sent, InlineKeyboardMarkup(rows + buttons), welcome_id=sent.id
+        )
     if await GetCleanWelcome(chat_id):
         await SetCleanWelcomeMessage(chat_id, sent.id)

@@ -1,9 +1,13 @@
+from functools import partial
+
 from pyrogram import Client, enums, filters
 
-from Emilia.custom_filter import command
+from Emilia.config import Config
+from Emilia.custom_filter import command, unified_wrapper
 from Emilia.database.report import get_report
 from Emilia.locales import tr
 from Emilia.utils.chat_status import is_user_admin
+from Emilia.utils.command_policy import enforce_rate_limit
 from Emilia.utils.get_user import mention_html
 
 
@@ -11,6 +15,10 @@ async def report_(client, message):
     chat_id = message.chat.id
 
     if not (await get_report(chat_id)):
+        return
+    if not await enforce_rate_limit(
+        client, message, f"{__name__}.report", Config.RATE_LIMIT_GENERAL
+    ):
         return
 
     if await is_user_admin(message, silent=True):
@@ -41,11 +49,12 @@ async def report_(client, message):
     )
 
 
-@command("report", chat_scope="group")
+@command("report", chat_scope="group", rate_limit=None)
 async def report(client, message):
     await report_(client, message)
 
 
-@Client.on_message(filters.group & filters.regex(pattern=(r"(?i)@admin(s)?")))
+@Client.on_message(filters.group & filters.regex(pattern=r"(?i)@admin(s)?"))
+@partial(unified_wrapper, command_name="report")
 async def regex_report(client, message):
     await report_(client, message)

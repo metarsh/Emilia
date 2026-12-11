@@ -32,6 +32,7 @@ from Emilia.locales import tr
 from Emilia.utils.chat_status import check_user
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.decorators import anonadmin_checker
+from Emilia.utils.errors import report_error
 from Emilia.utils.http import post
 from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.message_actor import message_actor
@@ -169,11 +170,19 @@ async def generate_quote(client, message):
     arguments = message.text.split(maxsplit=1)
     count, color, image, include_reply = _options(arguments[1] if len(arguments) > 1 else "")
     try:
-        messages = await client.get_messages(
-            message.chat.id,
-            list(range(message.reply_to_message_id, message.reply_to_message_id + count)),
-        )
+        replied = message.reply_to_message
+        if count == 1 and replied and not replied.empty:
+            messages = [replied]
+        else:
+            messages = await client.get_messages(
+                message.chat.id,
+                list(range(message.reply_to_message_id, message.reply_to_message_id + count)),
+                replies=0,
+            )
         messages = [item for item in messages if item and not item.empty]
+        if message.chat.is_forum and messages:
+            topic = messages[0].message_thread_id or 1
+            messages = [item for item in messages if (item.message_thread_id or 1) == topic]
         if not messages:
             return await message.reply_text(tr("quotes.reply_required"))
         extension = "png" if image else "webp"
@@ -203,17 +212,23 @@ async def generate_quote(client, message):
             sent = await (
                 message.reply_document(stream) if image else message.reply_sticker(stream)
             )
-        if not sent:
-            return
+    except (ClientError, RPCError, OSError, ValueError):
+        LOGGER.exception("Quote generation failed")
+        return await message.reply_text(tr("quotes.generation_failed"))
+    if not sent:
+        return
+
+    try:
         media = sent.document if image else sent.sticker
         quote = await storage.save_quote(db, message.chat.id, bot_id(client), media.file_id)
         if await storage.rating_enabled(db, message.chat.id):
             await sent.edit_reply_markup(
                 _rate_buttons(quote["_id"], quote["up_count"], quote["down_count"])
             )
-    except (ClientError, RPCError, PyMongoError, OSError, ValueError):
-        LOGGER.exception("Quote generation failed")
-        await message.reply_text(tr("quotes.generation_failed"))
+    except (RPCError, PyMongoError, OSError, ValueError) as error:
+        await report_error(
+            "quotes.save_or_rate", error, chat_id=message.chat.id, message_id=sent.id
+        )
 
 
 @command("qrate", chat_scope="group")

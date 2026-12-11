@@ -38,7 +38,7 @@ async def blocklistdelete(client, message):
         else:
             await reply_usage(message, blocklistdelete)
     else:
-        if getblocklistMessageDelete:
+        if await getblocklistMessageDelete(chat_id):
             await message.reply(
                 tr("blocklistdelete.i_am_currently_deleting_all_blocklisted_messages")
             )

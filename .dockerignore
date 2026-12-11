@@ -5,13 +5,14 @@
 !LICENSE
 !Emilia
 !Emilia/**
-!.github
 
 **/__pycache__/**
 **/*.py[cod]
 **/.env*
 **/*cookies*.txt
 **/*.session*
+**/*.pem
+**/*.key
 **/*.log
 **/downloads/**
 **/sessions/**

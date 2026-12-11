@@ -1,6 +1,7 @@
 import asyncio
 import os
 import time
+from itertools import batched
 
 from pymongo.errors import PyMongoError
 from pyrogram.enums import (
@@ -12,7 +13,6 @@ from pyrogram.enums import (
 )
 from pyrogram.errors import (
     ChatAdminRequired,
-    FloodWait,
     MessageDeleteForbidden,
     RPCError,
     UserAdminInvalid,
@@ -497,68 +497,146 @@ async def set_group_sticker(client, gpic):
 
 
 PURGE = {}
+PURGE_SELECTION_TTL = 600
+MAX_PURGE_SELECTIONS = 1024
 
 
 MAX_PURGE_MESSAGES = 5000
 
 
-async def _delete_batch(client, chat_id, msgs):
+async def _delete_batch(client, chat_id, msgs, *, deadline):
     try:
-        await client.delete_messages(chat_id, msgs)
-    except FloodWait as ex:
-        await asyncio.sleep(ex.value)
-        await _delete_batch(client, chat_id, msgs)
+        await flood_safe(lambda: client.delete_messages(chat_id, list(msgs)), deadline=deadline)
+        return 0
     except MessageDeleteForbidden:
         if len(msgs) == 1:
-            return
-        for m_id in msgs:
+            return 1
+        blocked = 0
+        for message_id in msgs:
             try:
-                await client.delete_messages(chat_id, m_id)
-            except FloodWait as ex:
-                await asyncio.sleep(ex.value)
-                try:
-                    await client.delete_messages(chat_id, m_id)
-                except MessageDeleteForbidden:
-                    pass
+                await flood_safe(
+                    lambda message_id=message_id: client.delete_messages(chat_id, message_id),
+                    deadline=deadline,
+                )
             except MessageDeleteForbidden:
-                pass
+                blocked += 1
+        return blocked
+
+
+async def _purge_range(client, event, first_id, last_id):
+    chat_id = event.chat.id
+    deadline = asyncio.get_running_loop().time() + 30
+    async with asyncio.timeout_at(deadline):
+        blocked = await _delete_batch(client, chat_id, (event.id,), deadline=deadline)
+        topic_id = event.message_thread_id or 1
+        for batch in batched(range(last_id, first_id - 1, -1), 100):
+            if event.chat.is_forum or event.topic_message:
+                messages = await flood_safe(
+                    lambda batch=batch: client.get_messages(chat_id, list(batch), replies=0),
+                    deadline=deadline,
+                )
+                batch = tuple(
+                    msg.id
+                    for msg in messages
+                    if not msg.empty
+                    and not msg.forum_topic_created
+                    and (msg.message_thread_id or 1) == topic_id
+                )
+            if batch:
+                blocked += await _delete_batch(client, chat_id, batch, deadline=deadline)
+        return blocked
+
+
+async def _can_purge(event, *, prepare=False):
+    if not _is_group(event):
+        if event.chat.type == ChatType.PRIVATE:
+            return True
+        await event.reply_text(tr("errors.group_only"))
+        return False
+    return await check_user(event, user_id=actor_id(event), privileges="can_delete_messages") and (
+        prepare or await bot_has_permission(event, privileges="can_delete_messages")
+    )
+
+
+async def _purge_anchor(event):
+    message = event.reply_to_message
+    if not message:
+        await reply_usage(event)
+        return None
+    if message.chat.id != event.chat.id or (
+        (event.chat.is_forum or event.topic_message)
+        and (event.message_thread_id or 1) != (message.message_thread_id or 1)
+        and not (message.forum_topic_created and event.message_thread_id == message.id)
+    ):
+        await event.reply_text(tr("admin.purge_reply_in_same_topic"))
+        return None
+    return message
+
+
+async def _run_purge(client, event, first_id, last_id, *, silent=False):
+    start = time.perf_counter()
+    try:
+        blocked = await _purge_range(client, event, first_id, last_id)
+    except (RPCError, OSError, TimeoutError) as error:
+        LOGGER.exception(
+            "Purge failed in chat %s over range %s to %s", event.chat.id, first_id, last_id
+        )
+        text = telegram_error_text(error) or tr("admin.purge_interrupted")
+    else:
+        if blocked:
+            text = tr("admin.purge_partial", count=blocked)
+        elif silent:
+            return
+        else:
+            text = tr(
+                "admin.purge_range_completed",
+                first_id=first_id,
+                last_id=last_id,
+                elapsed=f"{time.perf_counter() - start:.2f}",
+            )
+            notice = await client.send_message(
+                event.chat.id, text, message_thread_id=event.message_thread_id
+            )
+            await notice.delete()
+            return
+    await client.send_message(event.chat.id, text, message_thread_id=event.message_thread_id)
 
 
 @command("purgefrom")
 @anonadmin_checker
 async def purge_from(client, event):
-    msg = event.reply_to_message
+    msg = await _purge_anchor(event)
     if not msg:
-        return await reply_usage(event)
-    if not await check_user(
-        event, user_id=actor_id(event), privileges="can_delete_messages"
-    ) and _is_group(event):
         return
-    PURGE[(bot_id(client), event.chat.id)] = event.reply_to_message_id
-    await event.reply_text(tr("admin.purge_from", reply_to_message_id=event.reply_to_message_id))
+    if not await _can_purge(event, prepare=True):
+        return
+    key = (bot_id(client), event.chat.id, event.message_thread_id, actor_id(event))
+    PURGE.pop(key, None)
+    if len(PURGE) >= MAX_PURGE_SELECTIONS:
+        PURGE.pop(next(iter(PURGE)))
+    PURGE[key] = (msg.id, time.monotonic() + PURGE_SELECTION_TTL)
+    await event.reply_text(tr("admin.purge_from", reply_to_message_id=msg.id))
 
 
 @command("purgeto")
 @anonadmin_checker
 async def purge_to(client, event):
-    msg = event.reply_to_message
+    msg = await _purge_anchor(event)
     if not msg:
-        return await reply_usage(event)
-    if not await check_user(
-        event, user_id=actor_id(event), privileges="can_delete_messages"
-    ) and _is_group(event):
         return
-    try:
-        purge_from = PURGE[(bot_id(client), event.chat.id)]
-    except KeyError:
+    if not await _can_purge(event):
+        return
+    key = (bot_id(client), event.chat.id, event.message_thread_id, actor_id(event))
+    selection = PURGE.get(key)
+    if selection is None or selection[1] < time.monotonic():
+        PURGE.pop(key, None)
         return await event.reply_text(tr("admin.purge_from_not_found"))
-    reply = event.reply_to_message
-    if not reply:
-        return await reply_usage(event)
-    purge_to = reply.id
-    total = purge_to - purge_from + 1
+    purge_from = selection[0]
+    purge_to = msg.id
+    if purge_to < purge_from:
+        return await event.reply_text(tr("admin.purge_reversed_range"))
+    total = purge_to - purge_from + 2
     if total > MAX_PURGE_MESSAGES:
-        PURGE.pop((bot_id(client), event.chat.id), None)
         return await event.reply_text(
             tr(
                 "admin.range_covers_messages_which_over_limit_pick_closer",
@@ -566,85 +644,27 @@ async def purge_to(client, event):
                 max_purge_messages=MAX_PURGE_MESSAGES,
             )
         )
-    messages = []
-    try:
-        await _delete_batch(client, event.chat.id, [event.id])
-        for message in range(purge_to, purge_from - 1, -1):
-            messages.append(message)
-            if len(messages) == 100:
-                await _delete_batch(client, event.chat.id, messages)
-                messages = []
-
-        if messages:
-            await _delete_batch(client, event.chat.id, messages)
-        m = await client.send_message(event.chat.id, tr("admin.purged_completed"))
-        await m.delete()
-
-    except (RPCError, OSError) as e:
-        LOGGER.exception("Purge failed")
-        error_message = telegram_error_text(e) or tr(
-            "decorators.something_went_wrong_error_has_logged"
-        )
-        await client.send_message(event.chat.id, error_message)
-    finally:
-        PURGE.pop((bot_id(client), event.chat.id), None)
+    PURGE.pop(key, None)
+    await _run_purge(client, event, purge_from, purge_to)
 
 
 @command("purge")
 @anonadmin_checker
 async def purge(client, event):
-    chat = event.chat.id
-    start = time.perf_counter()
-    msgs = []
-    msg = event.reply_to_message
-    if not msg:
-        return await reply_usage(event)
-    if not await check_user(
-        event, user_id=actor_id(event), privileges="can_delete_messages"
-    ) and _is_group(event):
-        return
-
-    msg_id = msg.id
-    to_delete = event.id - 1
-    total = to_delete - msg_id + 2  # inclusive range + the command message
-    if total > MAX_PURGE_MESSAGES:
-        return await event.reply_text(
-            tr(
-                "admin.range_covers_messages_which_over_limit_reply_closer",
-                total=total,
-                max_purge_messages=MAX_PURGE_MESSAGES,
-            )
-        )
-
-    count = 0
-    await _delete_batch(client, chat, [event.id])
-    for m_id in range(to_delete, msg_id - 1, -1):
-        msgs.append(m_id)
-        count += 1
-        if len(msgs) == 100:
-            await _delete_batch(client, chat, msgs)
-            msgs = []
-
-    if msgs:
-        await _delete_batch(client, chat, msgs)
-    time_ = time.perf_counter() - start
-    m = await client.send_message(
-        chat, tr("admin.purged_messages_secs", count=count, purged_messages=f"{time_:0.2f}")
-    )
-    await m.delete()
+    return await _purge_reply_range(client, event)
 
 
 @command("spurge")
 @anonadmin_checker
 async def spurge(client, event):
-    chat = event.chat.id
-    msgs = []
-    msg = event.reply_to_message
+    return await _purge_reply_range(client, event, silent=True)
+
+
+async def _purge_reply_range(client, event, *, silent=False):
+    msg = await _purge_anchor(event)
     if not msg:
-        return await reply_usage(event)
-    if not await check_user(
-        event, user_id=actor_id(event), privileges="can_delete_messages"
-    ) and _is_group(event):
+        return
+    if not await _can_purge(event):
         return
 
     msg_id = msg.id
@@ -659,14 +679,7 @@ async def spurge(client, event):
             )
         )
 
-    await _delete_batch(client, chat, [event.id])
-    for m_id in range(to_delete, msg_id - 1, -1):
-        msgs.append(m_id)
-        if len(msgs) == 100:
-            await _delete_batch(client, chat, msgs)
-            msgs = []
-    if msgs:
-        await _delete_batch(client, chat, msgs)
+    await _run_purge(client, event, msg_id, to_delete, silent=silent)
 
 
 @command("del", chat_scope="group")

@@ -6,7 +6,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
-import orjson
 from PIL import Image
 
 from Emilia.application import LOGGER
@@ -14,6 +13,7 @@ from Emilia.config import Config
 from Emilia.utils.archive import download_bounded
 from Emilia.utils.executors import run_in_thread
 from Emilia.utils.http import post, read_bounded
+from Emilia.utils.json_codec import decode_json
 from Emilia.utils.tasks import finish_cleanup
 
 TMP_DOWNLOAD_DIRECTORY = str(Path(Config.TEMP_DOWNLOAD_DIRECTORY) / "uploads") + "/"
@@ -65,7 +65,7 @@ async def _login_and_fetch_zipline_token() -> str:
                     f"{body[:300] or 'empty response'}"
                 )
 
-    payload = orjson.loads(body or "{}")
+    payload = decode_json(body or "{}")
     token = payload.get("token") if isinstance(payload, dict) else None
     if not token:
         raise RuntimeError("Zipline token response did not include a token.")

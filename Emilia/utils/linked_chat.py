@@ -22,9 +22,17 @@ async def get_linked_channel(client, chat_id: int, *, fresh=False):
     return linked_id
 
 
+def is_channel_auto_forward(message) -> bool:
+    return bool(
+        message
+        and message.automatic_forward
+        and message.sender_chat
+        and message.chat.type == ChatType.SUPERGROUP
+        and message.sender_chat.type == ChatType.CHANNEL
+    )
+
+
 async def is_linked_forward(client, message) -> bool:
-    if not message or not message.automatic_forward or not message.sender_chat:
-        return False
-    if message.chat.type != ChatType.SUPERGROUP or message.sender_chat.type != ChatType.CHANNEL:
-        return False
-    return message.sender_chat.id == await get_linked_channel(client, message.chat.id, fresh=True)
+    return is_channel_auto_forward(message) and message.sender_chat.id == await get_linked_channel(
+        client, message.chat.id, fresh=True
+    )

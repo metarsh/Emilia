@@ -4,6 +4,8 @@
 *cookies*.txt
 *.session
 *.session-journal
+*.session-wal
+*.session-shm
 *.bson
 *.json
 !Emilia/locales/**/*.json
@@ -21,5 +23,6 @@ dist/
 *.egg-info/
 .ruff_cache/
 .mypy_cache/
+.pytest_cache/
 
 .agents/

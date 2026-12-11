@@ -3,13 +3,12 @@ from pyrogram import Client, filters
 from Emilia.database.pin import get_cleanlinked
 from Emilia.locales import tr
 from Emilia.utils.chat_status import bot_has_permission
-from Emilia.utils.linked_chat import is_linked_forward
+from Emilia.utils.linked_chat import is_channel_auto_forward, is_linked_forward
 
 
 @Client.on_message(filters.all & filters.group, group=6)
 async def cleanlinkedChecker(client, message):
-    chat_id = message.chat.id
-    if not (await get_cleanlinked(chat_id)):
+    if not is_channel_auto_forward(message) or not await get_cleanlinked(message.chat.id):
         return
 
     if await is_linked_forward(client, message):

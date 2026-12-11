@@ -19,6 +19,7 @@ from Emilia.config import Config
 from Emilia.custom_filter import callbackquery, command
 from Emilia.database.common import atomic_upsert
 from Emilia.locales import tr
+from Emilia.services.anilist_auth import code_cmd as code_cmd
 from Emilia.utils.anime import (
     AUTH_USERS,
     PIC_LS,
@@ -60,12 +61,12 @@ from Emilia.utils.chat_status import check_user
 from Emilia.utils.client_context import bot_username
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker
-from Emilia.utils.http import post
 from Emilia.utils.menu_guard import CallbackAccess, remember_menu
 
 SFW_GRPS = db["SFW_GROUPS"]
 SG = db["SUBSPLEASE_GROUPS"]
 MHD = db["MAL_HEADLINES_GROUPS"]
+_MEDIA_SEARCHES = {"ANIME": ANIME_DB, "MANGA": MANGA_DB, "CHARACTER": CHAR_DB, "AIRING": AIRING_DB}
 
 
 async def _settings_access(client, query, chat_id, *, privilege="can_change_info"):
@@ -88,6 +89,44 @@ no_pic = [
 ]
 
 
+async def _send_lookup_photo(client, chat_id, user_id, photo, caption, buttons):
+    try:
+        sent = await client.send_photo(chat_id, photo, caption=caption, reply_markup=buttons)
+        await remember_menu(sent, user_id, client=client)
+    except (WebpageMediaEmpty, WebpageCurlFailed):
+        LOGGER.debug("Anime media URL: %s", photo)
+        sent = await client.send_photo(chat_id, failed_pic, caption=caption, reply_markup=buttons)
+        await remember_menu(sent, user_id, client=client)
+
+
+async def _edit_lookup_photo(query, photo, caption, buttons):
+    try:
+        await query.edit_message_media(
+            InputMediaPhoto(photo, caption=caption), reply_markup=buttons
+        )
+    except (WebpageMediaEmpty, WebpageCurlFailed):
+        LOGGER.debug("Anime media URL: %s", photo)
+        await query.edit_message_media(
+            InputMediaPhoto(failed_pic, caption=caption), reply_markup=buttons
+        )
+
+
+async def _temporary_lookup_reply(message, error):
+    sent = await message.reply_text(error)
+    await asyncio.sleep(5)
+    return await sent.delete()
+
+
+async def _prompt_anilist_link(client, message):
+    button = InlineKeyboardButton(
+        tr("anime.auth"), url=f"https://t.me/{bot_username(client)}/?start=auth"
+    )
+    return await message.reply_text(
+        tr("anime.please_connect_your_account_first_to_use"),
+        reply_markup=InlineKeyboardMarkup([[button]]),
+    )
+
+
 @command("anime", disable=True)
 @anonadmin_checker(named=True, allow_channel=True)
 async def anime_cmd(client: Client, message: Message):
@@ -102,21 +141,16 @@ async def anime_cmd(client: Client, message: Message):
     if len(text) == 1:
         return await reply_usage(message)
     query = text[1]
-    auth = False
     vars_ = {"search": query}
     if query.isdigit():
         vars_ = {"id": int(query)}
-    if await AUTH_USERS.find_one({"id": auser}):
-        auth = True
+    auth = bool(await AUTH_USERS.find_one({"id": auser}))
     result = await get_anime(
         vars_, user=auser, auth=auth, cid=gid if gid != user else None, client=client
     )
-    if anime_error(result) is None:
-        title_img, finals_ = result[0], result[1]
-    else:
-        k = await message.reply_text(anime_error(result))
-        await asyncio.sleep(5)
-        return await k.delete()
+    if (error := anime_error(result)) is not None:
+        return await _temporary_lookup_reply(message, error)
+    title_img, finals_ = result[0], result[1]
     buttons = await get_btns("ANIME", result=result, user=user, auth=auth, client=client)
     if await SFW_GRPS.find_one({"id": gid}) and result[2][-1] is True:
         await client.send_photo(
@@ -125,75 +159,71 @@ async def anime_cmd(client: Client, message: Message):
             caption=tr("anime.this_anime_is_marked_18_and_not"),
         )
         return
-    try:
-        sent = await client.send_photo(gid, title_img, caption=finals_, reply_markup=buttons)
-        await remember_menu(sent, user, client=client)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", title_img)
-        sent = await client.send_photo(gid, failed_pic, caption=finals_, reply_markup=buttons)
-        await remember_menu(sent, user, client=client)
+    await _send_lookup_photo(client, gid, user, title_img, finals_, buttons)
     if title_img not in PIC_LS:
         PIC_LS.append(title_img)
+
+
+async def _paged_media_search(client, message, *, media, queries, search, blocked_caption):
+    words = (message.text or message.caption or "").split(maxsplit=1)
+    chat_id = message.chat.id
+    user, account = await query_identity(message)
+    if len(words) == 1:
+        return await reply_usage(message)
+
+    query_key = rand_key()
+    queries[query_key] = words[1]
+    auth = bool(await AUTH_USERS.find_one({"id": account}))
+    result = await search(
+        query_key,
+        1,
+        auth=auth,
+        user=account,
+        cid=chat_id if chat_id != user else None,
+        client=client,
+    )
+    if (error := anime_error(result)) is not None:
+        return await _temporary_lookup_reply(message, error)
+
+    photo, caption = result[0], result[1][0]
+    button_args = {
+        "lsqry": query_key,
+        "lspage": 1,
+        "user": user,
+        "result": result,
+        "auth": auth,
+        "client": client,
+    }
+    buttons = await get_btns(media, **button_args)
+    if await SFW_GRPS.find_one({"id": chat_id}) and result[2][-1] is True:
+        buttons = await get_btns(media, sfw=True, **button_args)
+        sent = await client.send_photo(
+            chat_id, no_pic[random.randint(0, 4)], caption=tr(blocked_caption), reply_markup=buttons
+        )
+        await remember_menu(sent, user, client=client)
+        return
+
+    await _send_lookup_photo(client, chat_id, user, photo, caption, buttons)
+    if photo not in PIC_LS:
+        PIC_LS.append(photo)
 
 
 @command("manga", disable=True)
 @anonadmin_checker(named=True, allow_channel=True)
 async def manga_cmd(client: Client, message: Message):
     """Search Manga Info"""
-    text = (message.text or message.caption or "").split(maxsplit=1)
-    gid = message.chat.id
     try:
-        await client.send_chat_action(gid, ChatAction.TYPING)
+        await client.send_chat_action(message.chat.id, ChatAction.TYPING)
     except (RPCError, OSError):
         pass
-    user, auser = await query_identity(message)
-    if len(text) == 1:
-        return await reply_usage(message)
-    query = text[1]
-    qdb = rand_key()
-    MANGA_DB[qdb] = query
-    auth = False
-    if await AUTH_USERS.find_one({"id": auser}):
-        auth = True
-    result = await get_manga(
-        qdb, 1, auth=auth, user=auser, cid=gid if gid != user else None, client=client
+    return await _paged_media_search(
+        client,
+        message,
+        media="MANGA",
+        queries=MANGA_DB,
+        search=get_manga,
+        blocked_caption="anime.this_manga_is_marked_18_and_not",
     )
-    if anime_error(result) is not None:
-        k = await message.reply_text(anime_error(result))
-        await asyncio.sleep(5)
-        return await k.delete()
-    pic, finals_ = result[0], result[1][0]
-    buttons = await get_btns(
-        "MANGA", lsqry=qdb, lspage=1, user=user, result=result, auth=auth, client=client
-    )
-    if await SFW_GRPS.find_one({"id": gid}) and result[2][-1] is True:
-        buttons = await get_btns(
-            "MANGA",
-            lsqry=qdb,
-            lspage=1,
-            user=user,
-            result=result,
-            auth=auth,
-            sfw=True,
-            client=client,
-        )
-        sent = await client.send_photo(
-            gid,
-            no_pic[random.randint(0, 4)],
-            caption=tr("anime.this_manga_is_marked_18_and_not"),
-            reply_markup=buttons,
-        )
-        await remember_menu(sent, user, client=client)
-        return
-    try:
-        sent = await client.send_photo(gid, pic, caption=finals_, reply_markup=buttons)
-        await remember_menu(sent, user, client=client)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        sent = await client.send_photo(gid, failed_pic, caption=finals_, reply_markup=buttons)
-        await remember_menu(sent, user, client=client)
-    if pic not in PIC_LS:
-        PIC_LS.append(pic)
 
 
 @command("character", disable=True)
@@ -212,81 +242,29 @@ async def character_cmd(client: Client, message: Message):
     query = text[1]
     qdb = rand_key()
     CHAR_DB[qdb] = query
-    auth = False
-    if await AUTH_USERS.find_one({"id": auser}):
-        auth = True
+    auth = bool(await AUTH_USERS.find_one({"id": auser}))
     result = await get_character(qdb, 1, auth=auth, user=auser)
-    if anime_error(result) is not None:
-        k = await message.reply_text(anime_error(result))
-        await asyncio.sleep(5)
-        return await k.delete()
+    if (error := anime_error(result)) is not None:
+        return await _temporary_lookup_reply(message, error)
     img = result[0]
     cap_text = result[1][0]
     buttons = await get_btns(
         "CHARACTER", user=user, lsqry=qdb, lspage=1, result=result, auth=auth, client=client
     )
-    try:
-        sent = await client.send_photo(gid, img, caption=cap_text, reply_markup=buttons)
-        await remember_menu(sent, user, client=client)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", img)
-        sent = await client.send_photo(gid, failed_pic, caption=cap_text, reply_markup=buttons)
-        await remember_menu(sent, user, client=client)
+    await _send_lookup_photo(client, gid, user, img, cap_text, buttons)
 
 
 @command("anilist", disable=True)
 @anonadmin_checker(named=True, allow_channel=True)
 async def anilist_cmd(client: Client, message: Message):
-    text = (message.text or message.caption or "").split(maxsplit=1)
-    gid = message.chat.id
-    user, auser = await query_identity(message)
-    if len(text) == 1:
-        return await reply_usage(message)
-    query = text[1]
-    qdb = rand_key()
-    ANIME_DB[qdb] = query
-    auth = False
-    if await AUTH_USERS.find_one({"id": auser}):
-        auth = True
-    result = await get_anilist(
-        qdb, 1, auth=auth, user=auser, cid=gid if gid != user else None, client=client
+    return await _paged_media_search(
+        client,
+        message,
+        media="ANIME",
+        queries=ANIME_DB,
+        search=get_anilist,
+        blocked_caption="anime.this_anime_is_marked_18_and_not",
     )
-    if anime_error(result) is not None:
-        k = await message.reply_text(anime_error(result))
-        await asyncio.sleep(5)
-        return await k.delete()
-    pic, msg = result[0], result[1][0]
-    buttons = await get_btns(
-        "ANIME", lsqry=qdb, lspage=1, result=result, user=user, auth=auth, client=client
-    )
-    if await SFW_GRPS.find_one({"id": gid}) and result[2][-1] is True:
-        buttons = await get_btns(
-            "ANIME",
-            lsqry=qdb,
-            lspage=1,
-            result=result,
-            user=user,
-            auth=auth,
-            sfw=True,
-            client=client,
-        )
-        sent = await client.send_photo(
-            gid,
-            no_pic[random.randint(0, 4)],
-            caption=tr("anime.this_anime_is_marked_18_and_not"),
-            reply_markup=buttons,
-        )
-        await remember_menu(sent, user, client=client)
-        return
-    try:
-        sent = await client.send_photo(gid, pic, caption=msg, reply_markup=buttons)
-        await remember_menu(sent, user, client=client)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        sent = await client.send_photo(gid, failed_pic, caption=msg, reply_markup=buttons)
-        await remember_menu(sent, user, client=client)
-    if pic not in PIC_LS:
-        PIC_LS.append(pic)
 
 
 @command(["flex", "user"], disable=True)
@@ -302,32 +280,12 @@ async def flex_cmd(client: Client, message: Message):
             qry = {"search": query[1]}
     user, auser = await query_identity(message)
     if "user" not in query[0] and not (await AUTH_USERS.find_one({"id": auser})):
-        return await message.reply_text(
-            tr("anime.please_connect_your_account_first_to_use"),
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            tr("anime.auth"),
-                            url=f"https://t.me/{bot_username(client)}/?start=auth",
-                        )
-                    ]
-                ]
-            ),
-        )
+        return await _prompt_anilist_link(client, message)
     result = await get_user(qry, query[0], auser, user)
-    if anime_error(result) is not None:
-        k = await message.reply_text(anime_error(result))
-        await asyncio.sleep(5)
-        return await k.delete()
+    if (error := anime_error(result)) is not None:
+        return await _temporary_lookup_reply(message, error)
     pic, msg, buttons = result
-    try:
-        sent = await client.send_photo(gid, pic, caption=msg, reply_markup=buttons)
-        await remember_menu(sent, user, client=client)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        sent = await client.send_photo(gid, failed_pic, caption=msg, reply_markup=buttons)
-        await remember_menu(sent, user, client=client)
+    await _send_lookup_photo(client, gid, user, pic, msg, buttons)
 
 
 @command("top", disable=True)
@@ -340,10 +298,8 @@ async def top_tags_cmd(client: Client, message: Message):
         get_tag = query[1]
     user = sender_id(message)
     result = await get_top_animes(get_tag, 1, user)
-    if anime_error(result) is not None:
-        k = await message.reply_text(anime_error(result))
-        await asyncio.sleep(5)
-        return await k.delete()
+    if (error := anime_error(result)) is not None:
+        return await _temporary_lookup_reply(message, error)
     if await SFW_GRPS.find_one({"id": gid}) and result[0][1] is True:
         return await message.reply_text(tr("anime.no_nsfw_stuff_allowed_in_this_group"))
     msg, buttons = result
@@ -361,10 +317,8 @@ async def studio_cmd(client: Client, message: Message):
     query = text[1]
     qdb = rand_key()
     STUDIO_DB[qdb] = query
-    auth = False
     user, auser = await query_identity(message)
-    if await AUTH_USERS.find_one({"id": auser}):
-        auth = True
+    auth = bool(await AUTH_USERS.find_one({"id": auser}))
     result = await get_studios(qdb, 1, user=auser, duser=user, auth=auth)
     if anime_error(result) is not None:
         x = await message.reply_text(tr("anime.no_results_found"))
@@ -386,15 +340,11 @@ async def airing_cmd(client: Client, message: Message):
     query = text[1]
     qdb = rand_key()
     AIRING_DB[qdb] = query
-    auth = False
     user, auser = await query_identity(message)
-    if await AUTH_USERS.find_one({"id": auser}):
-        auth = True
+    auth = bool(await AUTH_USERS.find_one({"id": auser}))
     result = await get_airing(qdb, 1, auth=auth, user=auser)
-    if anime_error(result) is not None:
-        k = await message.reply_text(anime_error(result))
-        await asyncio.sleep(5)
-        return await k.delete()
+    if (error := anime_error(result)) is not None:
+        return await _temporary_lookup_reply(message, error)
     coverImg, out = result[0]
     btn = await get_btns(
         "AIRING", user=user, result=result, auth=auth, lsqry=qdb, lspage=1, client=client
@@ -418,13 +368,7 @@ async def airing_cmd(client: Client, message: Message):
         )
         await remember_menu(sent, user, client=client)
         return
-    try:
-        sent = await client.send_photo(gid, coverImg, caption=out, reply_markup=btn)
-        await remember_menu(sent, user, client=client)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", coverImg)
-        sent = await client.send_photo(gid, failed_pic, caption=out, reply_markup=btn)
-        await remember_menu(sent, user, client=client)
+    await _send_lookup_photo(client, gid, user, coverImg, out, btn)
     update = True
     for i in PIC_LS:
         if coverImg in i:
@@ -518,61 +462,13 @@ async def man_code_cmd(client: Client, message: Message):
     await code_cmd(text[1], message)
 
 
-async def code_cmd(code: str, message: Message):
-    if not message.from_user or message.chat.type != ChatType.PRIVATE:
-        return await message.reply_text(tr("anime.send_this_cmd_in_pm"))
-    if not Config.ANILIST_CLIENT or not Config.ANILIST_SECRET:
-        return await message.reply_text(tr("anime.authorization_not_configured"))
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
-    json = {
-        "grant_type": "authorization_code",
-        "client_id": Config.ANILIST_CLIENT,
-        "client_secret": Config.ANILIST_SECRET,
-        "redirect_uri": Config.ANILIST_REDIRECT_URL,
-        "code": code,
-    }
-    us_ = message.from_user.id
-    if await AUTH_USERS.find_one({"id": us_}):
-        return await message.reply_text(tr("anime.you_have_already_authorized_yourself_if_you"))
-    response_obj = await post("https://anilist.co/api/v2/oauth/token", headers=headers, json=json)
-    if response_obj.status != 200:
-        await message.reply_text(
-            tr("anime.please_retry_authorization_process_something_unexpected_happened")
-        )
-        return
-    response = response_obj.json()
-    token = response.get("access_token") if isinstance(response, dict) else None
-    if isinstance(token, str) and token:
-        await atomic_upsert(AUTH_USERS, {"id": us_}, {"$set": {"id": us_, "token": token}})
-        await message.reply_text(tr("anime.authorization_successfull"))
-    else:
-        await message.reply_text(
-            tr("anime.please_retry_authorization_process_something_unexpected_happened")
-        )
-
-
 @command(["ame", "activity"], disable=True)
 @anonadmin_checker(named=True, allow_channel=True)
 async def activity_cmd(client: Client, message: Message):
     user, auser = await query_identity(message)
     gid = message.chat.id
     if not (await AUTH_USERS.find_one({"id": auser})):
-        return await message.reply_text(
-            tr("anime.please_connect_your_account_first_to_use"),
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            tr("anime.auth"),
-                            url=f"https://t.me/{bot_username(client)}/?start=auth",
-                        )
-                    ]
-                ]
-            ),
-        )
+        return await _prompt_anilist_link(client, message)
     result = await get_user(None, "flex", auser)
     if error := anime_error(result):
         return await message.reply_text(error)
@@ -582,13 +478,7 @@ async def activity_cmd(client: Client, message: Message):
     btns = InlineKeyboardMarkup(
         [[InlineKeyboardButton(tr("anime.profile"), url=f"https://anilist.co/user/{query}")]]
     )
-    try:
-        sent = await client.send_photo(gid, pic, caption=msg, reply_markup=btns)
-        await remember_menu(sent, user, client=client)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        sent = await client.send_photo(gid, failed_pic, caption=msg, reply_markup=btns)
-        await remember_menu(sent, user, client=client)
+    await _send_lookup_photo(client, gid, user, pic, msg, btns)
 
 
 @command("favourites", disable=True)
@@ -597,19 +487,7 @@ async def favourites_cmd(client: Client, message: Message):
     user, auser = await query_identity(message)
     gid = message.chat.id
     if not (await AUTH_USERS.find_one({"id": auser})):
-        return await message.reply_text(
-            tr("anime.please_connect_your_account_first_to_use"),
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            tr("anime.auth"),
-                            url=f"https://t.me/{bot_username(client)}/?start=auth",
-                        )
-                    ]
-                ]
-            ),
-        )
+        return await _prompt_anilist_link(client, message)
     result = await get_user(None, "flex", auser)
     if error := anime_error(result):
         return await message.reply_text(error)
@@ -633,23 +511,9 @@ async def favourites_cmd(client: Client, message: Message):
             [InlineKeyboardButton(tr("anime.profile"), url=f"https://anilist.co/user/{query}")],
         ]
     )
-    try:
-        sent = await client.send_photo(
-            gid,
-            result[0],
-            caption=tr("anime.choose_one_of_the_below_options"),
-            reply_markup=btn,
-        )
-        await remember_menu(sent, user, client=client)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", result[0])
-        sent = await client.send_photo(
-            gid,
-            failed_pic,
-            caption=tr("anime.choose_one_of_the_below_options"),
-            reply_markup=btn,
-        )
-        await remember_menu(sent, user, client=client)
+    await _send_lookup_photo(
+        client, gid, user, result[0], tr("anime.choose_one_of_the_below_options"), btn
+    )
 
 
 @command("logout")
@@ -722,26 +586,9 @@ async def page_btn(client: Client, cq: CallbackQuery):
     kek, media, query, page, auth, user = cq.data.split("_")
     user = int(user)
     gid = cq.message.chat.id
-    if media == "ANIME":
-        try:
-            ANIME_DB[query]
-        except KeyError:
-            return await cq.answer(tr("anime.query_expired_create_new_one"), show_alert=True)
-    if media == "MANGA":
-        try:
-            MANGA_DB[query]
-        except KeyError:
-            return await cq.answer(tr("anime.query_expired_create_new_one"), show_alert=True)
-    if media == "CHARACTER":
-        try:
-            CHAR_DB[query]
-        except KeyError:
-            return await cq.answer(tr("anime.query_expired_create_new_one"), show_alert=True)
-    if media == "AIRING":
-        try:
-            AIRING_DB[query]
-        except KeyError:
-            return await cq.answer(tr("anime.query_expired_create_new_one"), show_alert=True)
+    cache = _MEDIA_SEARCHES.get(media)
+    if cache is not None and query not in cache:
+        return await cq.answer(tr("anime.query_expired_create_new_one"), show_alert=True)
     authbool = bool(1) if auth == "True" else bool(0)
     if int(user) < 0:
         auser = await gcc(user, client=client)
@@ -787,11 +634,7 @@ async def page_btn(client: Client, cq: CallbackQuery):
             reply_markup=button,
         )
         return
-    try:
-        await cq.edit_message_media(InputMediaPhoto(pic, caption=msg), reply_markup=button)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        await cq.edit_message_media(InputMediaPhoto(failed_pic, caption=msg), reply_markup=button)
+    await _edit_lookup_photo(cq, pic, msg, button)
     await cq.answer()
     if media != "CHARACTER":
         if pic not in PIC_LS:
@@ -858,11 +701,7 @@ async def anime_btn(client: Client, cq: CallbackQuery):
         return await cq.edit_message_caption(error)
     pic, msg = result[0], result[1]
     btns = await get_btns("ANIME", result=result, user=user, auth=authbool, client=client)
-    try:
-        await cq.edit_message_media(InputMediaPhoto(pic, caption=msg), reply_markup=btns)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        await cq.edit_message_media(InputMediaPhoto(failed_pic, caption=msg), reply_markup=btns)
+    await _edit_lookup_photo(cq, pic, msg, btns)
     if pic not in PIC_LS:
         PIC_LS.append(pic)
 
@@ -953,11 +792,7 @@ async def flex_btn(client: Client, cq: CallbackQuery):
         auser = user
     result = await get_user_activity(int(query), user=int(auser), duser=int(user))
     pic, msg, btns = result
-    try:
-        await cq.edit_message_media(InputMediaPhoto(pic, caption=msg), reply_markup=btns)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        await cq.edit_message_media(InputMediaPhoto(failed_pic, caption=msg), reply_markup=btns)
+    await _edit_lookup_photo(cq, pic, msg, btns)
 
 
 @callbackquery(
@@ -996,20 +831,12 @@ async def list_favourites_btn(client: Client, cq: CallbackQuery):
         btn.append(
             [InlineKeyboardButton(tr("anime.profile"), url=f"https://anilist.co/user/{q[1]}")]
         )
-    try:
-        await cq.edit_message_media(
-            InputMediaPhoto(
-                f"https://img.anili.st/user/{q[1]}?a={time.time()}",
-                caption=tr("anime.choose_one_of_the_below_options"),
-            ),
-            reply_markup=InlineKeyboardMarkup(btn),
-        )
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", f"https://img.anili.st/user/{q[1]}?a={time.time()}")
-        await cq.edit_message_media(
-            InputMediaPhoto(failed_pic, caption=tr("anime.choose_one_of_the_below_options")),
-            reply_markup=InlineKeyboardMarkup(btn),
-        )
+    await _edit_lookup_photo(
+        cq,
+        f"https://img.anili.st/user/{q[1]}?a={time.time()}",
+        tr("anime.choose_one_of_the_below_options"),
+        InlineKeyboardMarkup(btn),
+    )
 
 
 @callbackquery(
@@ -1023,11 +850,7 @@ async def favourites_btn(client: Client, cq: CallbackQuery):
     else:
         auser = q[5]
     pic, msg, btns = await get_user_favourites(q[2], int(auser), q[1], q[3], q[4], duser=int(q[5]))
-    try:
-        await cq.edit_message_media(InputMediaPhoto(pic, caption=msg), reply_markup=btns)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        await cq.edit_message_media(InputMediaPhoto(failed_pic, caption=msg), reply_markup=btns)
+    await _edit_lookup_photo(cq, pic, msg, btns)
 
 
 @callbackquery(
@@ -1044,11 +867,7 @@ async def get_user_back_btn(client: Client, cq: CallbackQuery):
     if error := anime_error(result):
         return await cq.edit_message_caption(error)
     pic, msg, btns = result
-    try:
-        await cq.edit_message_media(InputMediaPhoto(pic, caption=msg), reply_markup=btns)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        await cq.edit_message_media(InputMediaPhoto(failed_pic, caption=msg), reply_markup=btns)
+    await _edit_lookup_photo(cq, pic, msg, btns)
 
 
 @callbackquery(
@@ -1056,26 +875,15 @@ async def get_user_back_btn(client: Client, cq: CallbackQuery):
 )
 async def toggle_favourites_btn(client: Client, cq: CallbackQuery):
     query = cq.data.split("_")
-    if query[1] == "ANIME" and len(query) > 4:
-        try:
-            ANIME_DB[query[3]]
-        except KeyError:
-            return await cq.answer(tr("anime.query_expired_create_new_one"), show_alert=True)
-    if query[1] == "MANGA":
-        try:
-            MANGA_DB[query[3]]
-        except KeyError:
-            return await cq.answer(tr("anime.query_expired_create_new_one"), show_alert=True)
-    if query[1] == "CHARACTER":
-        try:
-            CHAR_DB[query[3]]
-        except KeyError:
-            return await cq.answer(tr("anime.query_expired_create_new_one"), show_alert=True)
-    if query[1] == "STUDIO":
-        try:
-            STUDIO_DB[query[3]]
-        except KeyError:
-            return await cq.answer(tr("anime.query_expired_create_new_one"), show_alert=True)
+    media = query[1]
+    if media == "STUDIO":
+        cache = STUDIO_DB
+    elif media in {"MANGA", "CHARACTER"} or (media == "ANIME" and len(query) > 4):
+        cache = _MEDIA_SEARCHES[media]
+    else:
+        cache = None
+    if cache is not None and query[3] not in cache:
+        return await cq.answer(tr("anime.query_expired_create_new_one"), show_alert=True)
     idm = int(query[2])
     user = int(query.pop())
     if int(user) < 0:
@@ -1088,57 +896,29 @@ async def toggle_favourites_btn(client: Client, cq: CallbackQuery):
         await cq.answer(tr("anime.updated"), show_alert=True)
     else:
         return await cq.answer(tr("anime.failed_to_update"), show_alert=True)
-    result = (
-        (
-            await get_anime(
-                {"id": idm}, auth=True, user=auser, cid=gid if gid != user else None, client=client
-            )
+    standalone_anime = media == "ANIME" and len(query) == 3
+    if standalone_anime:
+        result = await get_anime(
+            {"id": idm}, auth=True, user=auser, cid=gid if gid != user else None, client=client
         )
-        if query[1] == "ANIME" and len(query) == 3
-        else (
-            (
-                await get_anilist(
-                    query[3],
-                    page=int(query[4]),
-                    auth=True,
-                    user=auser,
-                    cid=gid if gid != user else None,
-                    client=client,
-                )
+    else:
+        key, page = query[3], int(query[4])
+        if media in {"ANIME", "MANGA"}:
+            search = get_anilist if media == "ANIME" else get_manga
+            result = await search(
+                key,
+                page=page,
+                auth=True,
+                user=auser,
+                cid=gid if gid != user else None,
+                client=client,
             )
-            if query[1] == "ANIME" and len(query) != 3
-            else (
-                (
-                    await get_manga(
-                        query[3],
-                        page=int(query[4]),
-                        auth=True,
-                        user=auser,
-                        cid=gid if gid != user else None,
-                        client=client,
-                    )
-                )
-                if query[1] == "MANGA"
-                else (
-                    (await get_airing(query[3], auth=True, user=auser, ind=int(query[4])))
-                    if query[1] == "AIRING"
-                    else (
-                        (await get_character(query[3], int(query[4]), auth=True, user=auser))
-                        if query[1] == "CHARACTER"
-                        else (
-                            await get_studios(
-                                query[3],
-                                int(query[4]),
-                                user=auser,
-                                auth=True,
-                                duser=user,
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+        elif media == "AIRING":
+            result = await get_airing(key, ind=page, auth=True, user=auser)
+        elif media == "CHARACTER":
+            result = await get_character(key, page, auth=True, user=auser)
+        else:
+            result = await get_studios(key, page, user=auser, auth=True, duser=user)
     if error := anime_error(result):
         return await cq.edit_message_caption(error)
     if query[1] == "STUDIO":
@@ -1159,11 +939,7 @@ async def toggle_favourites_btn(client: Client, cq: CallbackQuery):
         lspage=int(query[4]) if len(query) != 3 else None,
         client=client,
     )
-    try:
-        await cq.edit_message_media(InputMediaPhoto(pic, caption=msg), reply_markup=btns)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        await cq.edit_message_media(InputMediaPhoto(failed_pic, caption=msg), reply_markup=btns)
+    await _edit_lookup_photo(cq, pic, msg, btns)
 
 
 @callbackquery(pattern=r"^almenu:[A-Za-z0-9_-]{16}$", access=CallbackAccess(account_resolver=gcc))
@@ -1376,16 +1152,7 @@ async def additional_info_btn(client: Client, cq: CallbackQuery):
             )
         ]
     )
-    try:
-        await cq.edit_message_media(
-            InputMediaPhoto(pic, caption=msg), reply_markup=InlineKeyboardMarkup(button)
-        )
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        await cq.edit_message_media(
-            InputMediaPhoto(failed_pic, caption=msg),
-            reply_markup=InlineKeyboardMarkup(button),
-        )
+    await _edit_lookup_photo(cq, pic, msg, InlineKeyboardMarkup(button))
     await cq.answer()
 
 
@@ -1434,16 +1201,7 @@ async def featured_in_btn(client: Client, cq: CallbackQuery):
             )
         ]
     )
-    try:
-        await cq.edit_message_media(
-            InputMediaPhoto(pic, caption=msg), reply_markup=InlineKeyboardMarkup(button)
-        )
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        await cq.edit_message_media(
-            InputMediaPhoto(failed_pic, caption=msg),
-            reply_markup=InlineKeyboardMarkup(button),
-        )
+    await _edit_lookup_photo(cq, pic, msg, InlineKeyboardMarkup(button))
 
 
 @callbackquery(
@@ -1507,16 +1265,7 @@ async def featured_in_switch_btn(client: Client, cq: CallbackQuery):
             )
         ]
     )
-    try:
-        await cq.edit_message_media(
-            InputMediaPhoto(pic, caption=msg), reply_markup=InlineKeyboardMarkup(button)
-        )
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", pic)
-        await cq.edit_message_media(
-            InputMediaPhoto(failed_pic, caption=msg),
-            reply_markup=InlineKeyboardMarkup(button),
-        )
+    await _edit_lookup_photo(cq, pic, msg, InlineKeyboardMarkup(button))
 
 
 headlines_text = tr("anime.turn_myanimelist_option_get_news_feeds_from_myanimelist")

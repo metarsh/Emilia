@@ -3,6 +3,7 @@ import asyncio
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import FloodWait, PeerIdInvalid, RPCError, UserNotParticipant
 from pyrogram.types import ChatAdministratorRights, ChatMember, ChatPermissions, User
+from redis.exceptions import RedisError
 
 from Emilia.application import LOGGER
 from Emilia.locales import tr
@@ -11,6 +12,7 @@ from Emilia.utils.cache import admin_cache
 from Emilia.utils.chat_context import effective_chat_id, origin_message
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.message_actor import actor_id, is_anonymous_admin
+from Emilia.utils.request_scope import current_request
 
 
 def _status(member: ChatMember | None) -> ChatMemberStatus | None:
@@ -57,11 +59,17 @@ def member_has_permission(member, privilege: str | None = None, *, owner=False) 
 
 
 async def get_chat_member_cached(
-    client, chat_id: int, user_id: int, *, fresh=False, strict=False
+    client, chat_id: int, user_id: int, *, fresh=False, strict=False, reuse=False
 ) -> ChatMember | None:
     cache_key = f"chat_member:{bot_id(client)}:{chat_id}:{user_id}"
+    request = current_request()
+    if request and reuse and cache_key in request.memberships:
+        return request.memberships[cache_key]
     if not fresh and not strict:
-        cached = await admin_cache.get(cache_key)
+        try:
+            cached = await admin_cache.get(cache_key)
+        except RedisError:
+            cached = None
         if cached is not None:
             return ChatMember(
                 client=client,
@@ -76,12 +84,18 @@ async def get_chat_member_cached(
                 if cached.get("permissions") is not None
                 else None,
             )
+    if request:
+        request.memberships.pop(cache_key, None)
     try:
-        member = await asyncio.wait_for(
-            client.get_chat_member(chat_id=chat_id, user_id=user_id), 10
-        )
+        async with asyncio.timeout(10):
+            member = await client.get_chat_member(chat_id=chat_id, user_id=user_id)
     except UserNotParticipant:
-        await admin_cache.delete(cache_key)
+        if request:
+            request.memberships[cache_key] = None
+        try:
+            await admin_cache.delete(cache_key)
+        except RedisError:
+            LOGGER.debug("Chat membership cache unavailable during invalidation")
         return None
     except FloodWait as error:
         if strict:
@@ -113,18 +127,25 @@ async def get_chat_member_cached(
         if getattr(member, "permissions", None)
         else None,
     }
-    await admin_cache.set(cache_key, payload, ttl=300)
+    if request:
+        request.memberships[cache_key] = member
+    try:
+        await admin_cache.set(cache_key, payload, ttl=300)
+    except RedisError:
+        LOGGER.debug("Chat membership cache unavailable during live lookup")
     return member
 
 
-async def has_chat_permission(client, chat_id, user_id, *, owner=False, privilege=None, fresh=True):
+async def has_chat_permission(client, chat_id, user_id, *, owner=False, privilege=None, fresh=None):
     if not isinstance(user_id, int) or user_id <= 0 or not isinstance(chat_id, int):
         return False
     if chat_id > 0:
         return chat_id == user_id and privilege is None
     if is_dev(user_id):
         return True
-    member = await get_chat_member_cached(client, chat_id, user_id, fresh=fresh)
+    member = await get_chat_member_cached(
+        client, chat_id, user_id, fresh=fresh is not False, reuse=fresh is None
+    )
     return member_has_permission(member, privilege, owner=owner)
 
 
@@ -153,7 +174,8 @@ async def _check_authority(
     owner=False,
     bot=False,
     silent=False,
-    fresh=True,
+    fresh=None,
+    strict=None,
 ):
     message, client, target, actor = _context(event, chat_id, user_id)
     if client is None or target is None:
@@ -170,6 +192,7 @@ async def _check_authority(
         actor = bot_id(client)
     # Anonymous messages establish admin status, not named rights or ownership.
     anonymous = not bot and actor == target and is_anonymous_admin(message)
+    missing = None
     if anonymous:
         allowed = not owner and (
             not permissions or getattr(message, "_emilia_anonymous_admin_allowed", False)
@@ -177,22 +200,35 @@ async def _check_authority(
     elif actor is None or actor <= 0:
         allowed = False
     else:
-        member = await get_chat_member_cached(client, target, actor, fresh=fresh)
-        allowed = member_has_permission(member, owner=owner) and all(
-            member_has_permission(member, permission, owner=owner) for permission in permissions
+        member = await get_chat_member_cached(
+            client,
+            target,
+            actor,
+            fresh=fresh is not False,
+            strict=not silent if strict is None else strict,
+            reuse=fresh is None,
         )
+        missing = next(
+            (
+                permission
+                for permission in permissions
+                if not member_has_permission(member, permission)
+            ),
+            None,
+        )
+        allowed = member_has_permission(member, owner=owner) and missing is None
     if not allowed and not silent:
         key = "permissions.bot_admin_required" if bot else "permissions.admin_required"
         if owner:
             key = "permissions.owner_required"
         elif permissions:
             messages = BOT_PERMISSIONS_STRINGS if bot else USERS_PERMISSIONS_STRINGS
-            key = messages.get(permissions[0], key)
+            key = messages.get(missing or permissions[0], key)
         await permission_denied(event, key)
     return allowed
 
 
-async def is_user_admin(message, user_id=None, chat_id=None, silent=False, fresh=True):
+async def is_user_admin(message, user_id=None, chat_id=None, silent=False, fresh=None):
     return await _check_authority(
         message, user_id=user_id, chat_id=chat_id, silent=silent, fresh=fresh
     )
@@ -204,12 +240,12 @@ async def is_chat_owner(message, chat_id=None, user_id=None, silent=True):
     )
 
 
-async def is_bot_admin(message, chat_id=None, silent=False, *, fresh=True):
+async def is_bot_admin(message, chat_id=None, silent=False, *, fresh=None):
     return await _check_authority(message, chat_id=chat_id, bot=True, silent=silent, fresh=fresh)
 
 
 async def user_has_permission(
-    message, user_id=None, chat_id=None, privileges=None, silent=False, fresh=True
+    message, user_id=None, chat_id=None, privileges=None, silent=False, fresh=None
 ):
     return await _check_authority(
         message, user_id=user_id, chat_id=chat_id, privileges=privileges, silent=silent, fresh=fresh
@@ -217,10 +253,16 @@ async def user_has_permission(
 
 
 async def bot_has_permission(
-    message, chat_id=None, privileges="can_change_info", silent=False, fresh=True
+    message, chat_id=None, privileges="can_change_info", silent=False, fresh=None, *, strict=None
 ):
     return await _check_authority(
-        message, chat_id=chat_id, privileges=privileges, bot=True, silent=silent, fresh=fresh
+        message,
+        chat_id=chat_id,
+        privileges=privileges,
+        bot=True,
+        silent=silent,
+        fresh=fresh,
+        strict=strict,
     )
 
 
@@ -257,7 +299,9 @@ async def can_restrict_member(message, user_id, chat_id=None):
 
 BOT_PERMISSIONS_STRINGS = {
     "can_delete_messages": "chat_status.looks_like_haven_t_got_right_delete_messages",
-    "can_restrict_members": "chat_status.could_not_set_telegram_chat_privileges_locks_have",
+    "can_restrict_members": "permissions.bot_restrict_members_required",
+    "can_invite_users": "permissions.bot_invite_users_required",
+    "can_manage_topics": "permissions.bot_manage_topics_required",
     "can_promote_members": "chat_status.don_t_have_permission_promote_demote_someone_chat",
     "can_change_info": "chat_status.don_t_have_permission_change_chat_title_photo",
     "can_pin_messages": "chat_status.don_t_have_permission_pin_messages_chat",
@@ -272,6 +316,7 @@ USERS_PERMISSIONS_STRINGS = {
     "can_change_info": "chat_status.don_t_have_enough_permission_change_chat_title",
     "can_invite_users": "chat_status.re_not_allowed_invite_new_users_chat",
     "can_pin_messages": "chat_status.re_not_allowed_pin_messages",
+    "can_manage_topics": "permissions.manage_topics_required",
     "can_send_media_messages": "chat_status.re_not_allowed_send_audios_documents_photos_videos",
     "can_send_stickers": "chat_status.re_not_allowed_send_stickers_implies_can_send",
     "can_send_animations": "chat_status.re_not_allowed_send_animations_gifs_implies_can",

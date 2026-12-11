@@ -1,9 +1,8 @@
 import secrets
 
-import orjson
-
 from Emilia.config import Config
 from Emilia.locales import tr
+from Emilia.utils.json_codec import decode_json, encode_json
 
 _EDIT = """
 local queue = cjson.decode(redis.call('GET', KEYS[1]) or '[]')
@@ -62,10 +61,10 @@ def tag_tracks(tracks):
 
 
 def _decode_queue(raw):
-    tracks = orjson.loads(raw) if raw else []
+    tracks = decode_json(raw) if raw else []
     if not isinstance(tracks, list):
         raise ValueError("Invalid music queue data")
-    return [orjson.loads(track) for track in tracks]
+    return [decode_json(track) for track in tracks]
 
 
 async def _patch_queue(cache, key, transform, ttl=0, *, raw=None):
@@ -79,7 +78,7 @@ async def _patch_queue(cache, key, transform, ttl=0, *, raw=None):
         queue = _decode_queue(raw)
         if not transform(queue):
             return queue
-        encoded = orjson.dumps([orjson.dumps(track).decode() for track in queue])
+        encoded = encode_json([encode_json(track) for track in queue])
         if await script(
             keys=[cache._rkey(key)],
             args=[
@@ -87,7 +86,7 @@ async def _patch_queue(cache, key, transform, ttl=0, *, raw=None):
                 encoded,
                 ttl,
                 cache._channel_name,
-                orjson.dumps({"i": cache._instance_id, "k": key}),
+                encode_json({"i": cache._instance_id, "k": key}),
             ],
         ):
             return queue
@@ -115,9 +114,7 @@ async def edit_queue(cache, key, action, value, ttl):
     elif not isinstance(value, int) or value < 1:
         raise ValueError("Queue positions must be positive integers")
     cache._invalidate(key)
-    payload = (
-        [orjson.dumps(track).decode() for track in value] if isinstance(value, list) else value
-    )
+    payload = [encode_json(track) for track in value] if isinstance(value, list) else value
     try:
         if action == "update":
             updates = {track["_queue_id"]: track for track in value}
@@ -136,18 +133,18 @@ async def edit_queue(cache, key, action, value, ttl):
             keys=[cache._rkey(key)],
             args=[
                 action,
-                orjson.dumps(payload),
+                encode_json(payload),
                 ttl,
                 Config.MUSIC_MAX_QUEUE_TRACKS,
                 cache._channel_name,
-                orjson.dumps({"i": cache._instance_id, "k": key}),
+                encode_json({"i": cache._instance_id, "k": key}),
             ],
         )
     finally:
         cache._invalidate(key)
     if count < 0:
         raise ValueError(tr("music.queue_full", limit=Config.MUSIC_MAX_QUEUE_TRACKS))
-    return count, orjson.loads(removed) if removed else None
+    return count, decode_json(removed) if removed else None
 
 
 async def read_queue(cache, key):

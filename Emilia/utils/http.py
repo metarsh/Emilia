@@ -5,9 +5,9 @@ from email.utils import parsedate_to_datetime
 from math import isfinite
 
 import aiohttp
-import orjson
 
 from Emilia.config import Config
+from Emilia.utils.json_codec import decode_json, encode_json
 from Emilia.utils.net_guard import PublicResolver, request_safe
 
 _aiohttp_session = None
@@ -28,7 +28,7 @@ async def get_aiohttp_session(*, public_only=False) -> aiohttp.ClientSession:
             )
             session = aiohttp.ClientSession(
                 connector=connector,
-                json_serialize=lambda value: orjson.dumps(value).decode(),
+                json_serialize=encode_json,
                 timeout=aiohttp.ClientTimeout(total=30),
                 trust_env=False,
                 headers={"User-Agent": Config.HTTP_USER_AGENT},
@@ -78,7 +78,7 @@ class HTTPResponse:
         return self._content.decode(self._response.charset or "utf-8", errors="replace")
 
     def json(self):
-        return orjson.loads(self._content)
+        return decode_json(self._content)
 
     def raise_for_status(self):
         self._response.raise_for_status()
@@ -139,10 +139,14 @@ async def _request(
                     **kwargs,
                 )
             try:
-                result = HTTPResponse(response, await read_bounded(response, max_bytes))
-                if response.status not in {429, 500, 502, 503, 504} or attempt == attempts - 1:
-                    return result
-                delay = retry_after(response.headers, delay)
+                retryable = response.status in {429, 500, 502, 503, 504} and attempt < attempts - 1
+                if retryable:
+                    delay = retry_after(response.headers, delay)
+                exceeds_retry_budget = (
+                    "Retry-After" in response.headers and delay > Config.HTTP_RETRY_MAX_DELAY
+                )
+                if not retryable or exceeds_retry_budget:
+                    return HTTPResponse(response, await read_bounded(response, max_bytes))
             finally:
                 response.release()
         except (TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError):

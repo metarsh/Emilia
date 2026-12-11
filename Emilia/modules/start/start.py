@@ -1,7 +1,8 @@
+import html
 from contextlib import suppress
 
 from pyrogram import filters
-from pyrogram.enums import ButtonStyle, ChatType
+from pyrogram.enums import ButtonStyle, ChatType, ParseMode
 from pyrogram.errors import MessageDeleteForbidden, RPCError
 from pyrogram.types import (
     InlineKeyboardButton,
@@ -60,14 +61,35 @@ async def build_start_message(client):
         else Config.START_PIC
     )
 
+    username = bot_username(client)
     buttons = [
         [
             InlineKeyboardButton(
-                tr("buttons.help"), callback_data="help:list:0", style=ButtonStyle.PRIMARY
+                tr("start.add_to_group"),
+                url=f"https://t.me/{username}?startgroup",
+                style=ButtonStyle.PRIMARY,
             )
-        ],
-        [InlineKeyboardButton(tr("start.how_to_clone"), callback_data="clone_help")],
+        ]
     ]
+    shortcuts = [InlineKeyboardButton(tr("buttons.help"), callback_data="help:home")]
+    if not getattr(client, "is_clone", False):
+        shortcuts.append(
+            InlineKeyboardButton(
+                tr("start.playlists"), url=f"https://t.me/{username}?start=playlists"
+            )
+        )
+    buttons.extend(
+        [shortcuts, [InlineKeyboardButton(tr("help.about"), callback_data="help:about")]]
+    )
+    welcome = tr(
+        "start.welcome",
+        name=html.escape(bot_name(client)),
+        url=html.escape(start_pic_url or f"https://t.me/{username}", quote=True),
+    )
+    return welcome, InlineKeyboardMarkup(buttons), photo
+
+
+def about_keyboard():
     links = []
     if Config.SUPPORT_CHAT:
         links.append(
@@ -81,21 +103,17 @@ async def build_start_message(client):
                 tr("group_onboarding.news"), url=f"https://t.me/{Config.UPDATE_CHANNEL}"
             )
         )
-    if links:
-        buttons.insert(1, links)
-    welcome = tr(
-        "start.welcome",
-        name=bot_name(client),
-        url=start_pic_url or f"https://t.me/{bot_username(client)}",
-    )
-    buttons.append([_hanabi_button()])
+    buttons = [links] if links else []
+    tools = [InlineKeyboardButton(tr("start.how_to_clone"), callback_data="clone_help")]
     if Config.SOURCE_URL:
-        buttons.append([InlineKeyboardButton(tr("start.source_code"), url=Config.SOURCE_URL)])
-
-    return (
-        welcome,
-        InlineKeyboardMarkup(buttons),
-        photo,
+        tools.append(InlineKeyboardButton(tr("start.source_code"), url=Config.SOURCE_URL))
+    return InlineKeyboardMarkup(
+        [
+            *buttons,
+            tools,
+            [_hanabi_button()],
+            [InlineKeyboardButton(tr("buttons.back"), callback_data="help:start")],
+        ]
     )
 
 
@@ -128,17 +146,21 @@ async def starttt(client, message):
 
             if photo:
                 try:
-                    await message.reply_photo(photo, caption=text, reply_markup=markup)
+                    await message.reply_photo(
+                        photo, caption=text, reply_markup=markup, parse_mode=ParseMode.HTML
+                    )
                 except (RPCError, OSError):
                     await message.reply_text(
                         text,
                         reply_markup=markup,
+                        parse_mode=ParseMode.HTML,
                         link_preview_options=LinkPreviewOptions(is_disabled=True),
                     )
             else:
                 await message.reply_text(
                     text,
                     reply_markup=markup,
+                    parse_mode=ParseMode.HTML,
                     link_preview_options=LinkPreviewOptions(is_disabled=False),
                 )
 
@@ -149,7 +171,19 @@ async def starttt(client, message):
                 current_bot_id = int(client.bot_token.split(":")[0])
                 await add_chat(message.chat.id, message.chat.title, bot_id=current_bot_id)
 
-            await message.reply(tr("start.hey_there_ping_me_in_my_pm"))
+            await message.reply(
+                tr("start.hey_there_ping_me_in_my_pm"),
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                tr("help.open_private"),
+                                url=f"https://t.me/{bot_username(client)}?start=help_",
+                            )
+                        ]
+                    ]
+                ),
+            )
 
     if len(message.text.split()) > 1:
         user = message.from_user.id
@@ -237,31 +271,31 @@ def start_query_is(message, name: str) -> bool:
     return message.text.split(maxsplit=1)[1].partition("_")[0] == name
 
 
-button = [[InlineKeyboardButton(tr("start.clone_commands"), callback_data="bot_clone")]]
-
-
 @callbackquery(
     filters=filters.regex("^(clone_help|bot_clone)$"), access=CallbackAccess(public=True)
 )
 async def callback_query_handler(client, callback_query):
     await callback_query.answer()
     if callback_query.data == "clone_help":
-        await callback_query.message.reply_text(
-            clone_help,
-            reply_markup=InlineKeyboardMarkup(button),
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
-        # The next screen is already sent; deletion is only cleanup.
+        text = clone_help
+        rows = [[InlineKeyboardButton(tr("start.clone_commands"), callback_data="bot_clone")]]
+        back = "help:about"
+    else:
+        text = help_text
+        rows = []
+        back = "clone_help"
+    rows.append([InlineKeyboardButton(tr("buttons.back"), callback_data=back)])
+    options = {
+        "reply_markup": InlineKeyboardMarkup(rows),
+        "link_preview_options": LinkPreviewOptions(is_disabled=True),
+    }
+    message = callback_query.message
+    if message.text or getattr(message, "rich_message", None):
+        await message.edit_text(text, **options)
+    else:
+        await message.reply_text(text, **options)
         with suppress(MessageDeleteForbidden):
-            await callback_query.message.delete()
-        return
-    if callback_query.data == "bot_clone":
-        await callback_query.message.reply_text(
-            help_text, link_preview_options=LinkPreviewOptions(is_disabled=True)
-        )
-        with suppress(MessageDeleteForbidden):
-            await callback_query.message.delete()
-        return
+            await message.delete()
 
 
 clone_help = tr("clones.setup_guide") + "\n\n" + tr("clones.business_bot_offer", url=HANABI_URL)

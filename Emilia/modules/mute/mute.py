@@ -1,7 +1,7 @@
 import html
 
 from pyrogram.enums import ParseMode
-from pyrogram.errors import BadRequest
+from pyrogram.errors import MessageDeleteForbidden
 
 from Emilia.custom_filter import command
 from Emilia.locales import tr
@@ -9,7 +9,7 @@ from Emilia.utils.chat_context import effective_chat_id
 from Emilia.utils.chat_status import bot_has_permission, can_restrict_member, check_admins
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.decorators import anonadmin_checker, log_to_channel
-from Emilia.utils.get_user import get_text, get_user_id, mention_html
+from Emilia.utils.get_user import mention_html, resolve_target
 from Emilia.utils.message_actor import actor_id, actor_name
 from Emilia.utils.restrictions import restrict_member
 
@@ -33,9 +33,9 @@ async def _mute(client, message):
     if not await check_admins(message, privileges="can_restrict_members"):
         return
 
-    user_info = await get_user_id(message)
+    user_info, reason = await resolve_target(message, reply_only=mode == "dmute")
     if user_info is None:
-        return
+        return await message.reply_text(tr("errors.user_not_found"))
     user_id = user_info.id
 
     if user_id == bot_id(client):
@@ -49,10 +49,7 @@ async def _mute(client, message):
         await message.reply(tr("mute.surely_i_don_t_plan_to_mute"))
         return
 
-    try:
-        await restrict_member(chat_id, user_id, client=client)
-    except BadRequest:
-        return await message.reply(tr("mute.give_me_ban_user_rights_to_perform"))
+    await restrict_member(chat_id, user_id, client=client)
 
     if mode == "dmute":
         if message.reply_to_message:
@@ -61,19 +58,24 @@ async def _mute(client, message):
     elif mode == "smute":
         message_id = message.id
 
+    deletion_denied = False
+    if message_id is not None:
+        try:
+            await client.delete_messages(chat_id=message.chat.id, message_ids=message_id)
+        except MessageDeleteForbidden:
+            deletion_denied = True
+
     if mode != "smute":
         actor_html = mention_html(actor_id(message), actor_name(message), client=client)
         target_html = mention_html(user_info.id, user_info.first_name, client=client)
         text = tr("mute.yep_has_muted", target_html=target_html, actor_html=actor_html)
 
-        reason = get_text(message)
         if reason:
             text += tr("bans.execute_operation_reason", reason=html.escape(reason))
-
+        if deletion_denied:
+            text += "\n" + tr("admin.message_delete_forbidden")
         await message.reply(text, parse_mode=ParseMode.HTML)
-
-    # Deletaion of message according to user admin command
-    if message_id is not None:
-        await client.delete_messages(chat_id=message.chat.id, message_ids=message_id)
+    elif deletion_denied:
+        await message.reply_text(tr("admin.message_delete_forbidden"))
 
     return "MUTE", user_info.id, user_info.first_name

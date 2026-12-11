@@ -16,11 +16,14 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-async def dump_database(database, destination: Path) -> dict:
+async def dump_database(database, destination: Path, *, filters=None) -> dict:
     destination.mkdir(parents=True, exist_ok=True)
     manifest = {"version": 1, "created_at": datetime.now(UTC).isoformat(), "collections": []}
     cursor = await database.list_collections()
     collections = [item async for item in cursor]
+    if filters is not None:
+        collections = [item for item in collections if item["name"] in filters]
+        manifest["scope"] = "selected_documents"
     if any(item["type"] != "collection" for item in collections):
         raise ValueError("This backup format requires regular collections")
     for item in sorted(collections, key=lambda item: item["name"]):
@@ -30,7 +33,8 @@ async def dump_database(database, destination: Path) -> dict:
         count = 0
         chunk = bytearray()
         with path.open("wb") as output:
-            async for document in database[name].find({}):
+            selector = filters[name] if filters is not None else {}
+            async for document in database[name].find(selector):
                 chunk.extend(bson.BSON.encode(document))
                 count += 1
                 if len(chunk) >= 256 * 1024:

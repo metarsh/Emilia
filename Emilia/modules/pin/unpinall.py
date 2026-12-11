@@ -6,7 +6,7 @@ from Emilia.custom_filter import callbackquery, command
 from Emilia.locales import tr
 from Emilia.utils.chat_context import effective_chat_id
 from Emilia.utils.chat_status import user_has_permission
-from Emilia.utils.confirmation import authorize_chat_confirmation, send_confirmation
+from Emilia.utils.confirmation import apply_chat_reset, send_confirmation
 from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.menu_guard import CallbackAccess
 
@@ -32,14 +32,13 @@ async def unpinall(client, message):
 
 @callbackquery(filters=filters.regex("^unpin(?:yes|no)_"), access=CallbackAccess(public=True))
 async def unpinall_callback(client: Client, callback_query: CallbackQuery):
-    data = await authorize_chat_confirmation(
-        client, callback_query, "unpin_all", privilege="can_pin_messages"
+    await apply_chat_reset(
+        client,
+        callback_query,
+        action="unpin_all",
+        affirmative="unpinyes",
+        reset=client.unpin_all_chat_messages,
+        success="unpinall.all_pinned_messages_have_been_unpinned",
+        owner=False,
+        privilege="can_pin_messages",
     )
-    if data is None:
-        return
-    if callback_query.data.startswith("unpinyes_"):
-        await client.unpin_all_chat_messages(data["chat_id"])
-        text = tr("unpinall.all_pinned_messages_have_been_unpinned")
-    else:
-        text = tr("clone.cancelled")
-    await callback_query.message.edit_text(text)

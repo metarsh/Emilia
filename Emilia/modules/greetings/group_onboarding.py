@@ -13,36 +13,31 @@ from pyrogram.types import (
 from redis.exceptions import RedisError
 
 from Emilia.application import LOGGER, db
-from Emilia.config import Config
 from Emilia.custom_filter import callbackquery
-from Emilia.database.common import atomic_upsert
+from Emilia.database.antispam import set_antispam_enabled
 from Emilia.database.connection import connectDB
-from Emilia.database.filters import get_filters_list
-from Emilia.database.locks import get_locks, lock_db, unlock_db
 from Emilia.database.log_channels import get_set_channel
-from Emilia.database.notes import NoteList
-from Emilia.database.rules import get_private_note, get_rules
+from Emilia.database.rules import get_rules
 from Emilia.database.warnings import (
-    get_warn_mode,
     set_warn_limit_db,
-    set_warn_mode_db,
-    warn_limit,
 )
 from Emilia.database.welcome import (
-    GetWelcomemessageOnOff,
     SetCaptcha,
     SetWelcomeMessageOnOff,
-    isGetCaptcha,
 )
 from Emilia.locales import tr
-from Emilia.modules.antichannel import antichannelmode_off, antichannelmode_on
-from Emilia.modules.antiflood import DB as ANTIFLOOD_DB
-from Emilia.modules.antiflood import (
-    _flood_status_cache as antiflood_status_cache,
+from Emilia.services.group_setup import (
+    _apply_preset,
+    _set_antichannel,
+    _set_antiflood,
+    _set_chatbot,
+    _set_lock_bundle,
+    _set_rankings,
+    extras_settings,
+    protection_settings,
+    summary_settings,
+    welcome_settings,
 )
-from Emilia.modules.antiflood import _settings_cache as antiflood_settings_cache
-from Emilia.modules.levels import _level_cache
-from Emilia.modules.warnings.set_warn_mode import WarnModeMap
 from Emilia.utils.auth import is_dev
 from Emilia.utils.chat_status import (
     get_chat_member_cached,
@@ -50,7 +45,7 @@ from Emilia.utils.chat_status import (
     member_is_admin,
     member_is_present,
 )
-from Emilia.utils.client_context import bot_id, bot_username
+from Emilia.utils.client_context import bot_id, bot_name, bot_username
 from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.tasks import spawn
 
@@ -68,17 +63,6 @@ PRIVILEGE_LABELS = {
 
 def _bool_text(value: bool) -> str:
     return "On" if value else "Off"
-
-
-def _warn_mode_text(mode_value: int) -> str:
-    mapping = {
-        WarnModeMap.Ban.value: "Ban",
-        WarnModeMap.Kick.value: "Kick",
-        WarnModeMap.Mute.value: "Mute",
-        WarnModeMap.Tban.value: tr("group_onboarding.temp_ban"),
-        WarnModeMap.Tmute.value: tr("group_onboarding.temp_mute"),
-    }
-    return mapping.get(mode_value, "Mute")
 
 
 def _format_locks(locks: Iterable[str]) -> str:
@@ -183,18 +167,11 @@ def _group_keyboard(client: Client, chat_id: int, has_rules: bool) -> InlineKeyb
             InlineKeyboardButton(
                 tr("group_onboarding.set_up_bot_name"),
                 url=f"https://t.me/{bot_username(client)}?start=onboard_{chat_id}",
+                style=ButtonStyle.PRIMARY,
             ),
             InlineKeyboardButton(
                 tr("group_onboarding.try_bot_name"),
                 url=f"https://t.me/{bot_username(client)}?start=starter_{chat_id}",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                tr("group_onboarding.support"), url=f"https://t.me/{Config.SUPPORT_CHAT}"
-            ),
-            InlineKeyboardButton(
-                tr("group_onboarding.news"), url=f"https://t.me/{Config.UPDATE_CHANNEL}"
             ),
         ],
     ]
@@ -205,7 +182,6 @@ def _group_keyboard(client: Client, chat_id: int, has_rules: bool) -> InlineKeyb
                 InlineKeyboardButton(
                     tr("filters.rules"),
                     url=f"https://t.me/{bot_username(client)}?start=rules_{chat_id}",
-                    style=ButtonStyle.PRIMARY,
                 ),
             ]
         )
@@ -215,7 +191,6 @@ def _group_keyboard(client: Client, chat_id: int, has_rules: bool) -> InlineKeyb
             InlineKeyboardButton(
                 tr("group_onboarding.pin_guide"),
                 callback_data="grpguide:pin",
-                style=ButtonStyle.PRIMARY,
             ),
             InlineKeyboardButton(tr("group_onboarding.hide_in_1h"), callback_data="grpguide:hide"),
         ]
@@ -223,242 +198,52 @@ def _group_keyboard(client: Client, chat_id: int, has_rules: bool) -> InlineKeyb
     return InlineKeyboardMarkup(rows)
 
 
-async def _get_settings(chat_id: int) -> dict:
-    (
-        welcome_on,
-        captcha_on,
-        rules_text,
-        private_rules,
-        log_channel,
-        warn_limit_value,
-        warn_mode_data,
-        locks,
-        notes,
-        filters_list,
-        flood_doc,
-        antispam_doc,
-        antichannel_doc,
-        chatbot_doc,
-        level_doc,
-    ) = await asyncio.gather(
-        GetWelcomemessageOnOff(chat_id),
-        isGetCaptcha(chat_id),
-        get_rules(chat_id),
-        get_private_note(chat_id),
-        get_set_channel(chat_id),
-        warn_limit(chat_id),
-        get_warn_mode(chat_id),
-        get_locks(chat_id),
-        NoteList(chat_id),
-        get_filters_list(chat_id),
-        db.antiflood_chats.find_one({"chat_id": chat_id}),
-        db.vanitas.find_one({"chat_id": chat_id}),
-        db.antichannel.find_one({"chat_id": chat_id}),
-        db.chatbotto.find_one({"chat_id": chat_id}),
-        db.onofflevel.find_one({"chat_id": chat_id}),
-    )
-
-    flood_on = bool(flood_doc and flood_doc.get("status") != "off")
-    flood_limit = int((flood_doc or {}).get("limit", 10))
-    rankings_on = bool(level_doc and not level_doc.get("disabled", False))
-
-    return {
-        "welcome_on": welcome_on,
-        "captcha_on": captcha_on,
-        "rules_set": bool(rules_text),
-        "rules_private": private_rules,
-        "log_channel": log_channel,
-        "warn_limit": warn_limit_value,
-        "warn_mode": _warn_mode_text(warn_mode_data[0]),
-        "locks": list(locks),
-        "notes_count": len(notes),
-        "filters_count": len(filters_list),
-        "flood_on": flood_on,
-        "flood_limit": flood_limit,
-        "antispam_on": antispam_doc is None,
-        "antichannel_on": bool(antichannel_doc),
-        "chatbot_on": bool(chatbot_doc),
-        "rankings_on": rankings_on,
-    }
-
-
-async def _set_antiflood(chat_id: int, enabled: bool, limit: int | None = None):
-    current = await ANTIFLOOD_DB.find_one({"chat_id": chat_id}) or {}
-    if enabled:
-        effective_limit = int(current.get("limit", 10) if limit is None else limit)
-        await atomic_upsert(
-            ANTIFLOOD_DB,
-            {"chat_id": chat_id},
-            {
-                "$set": {
-                    "chat_id": chat_id,
-                    "status": "on",
-                    "limit": effective_limit,
-                    "action": current.get("action", "mute"),
-                    "clear": current.get("clear", "yes"),
-                    "timed_status": current.get("timed_status", "off"),
-                    "timed_limit": int(current.get("timed_limit", 10)),
-                    "timed_duration": int(current.get("timed_duration", 10)),
-                    "time": current.get("time"),
-                }
-            },
-        )
-        await antiflood_status_cache.set(f"flood_on:{chat_id}", True, ttl=60)
-    else:
-        await atomic_upsert(ANTIFLOOD_DB, {"chat_id": chat_id}, {"$set": {"status": "off"}})
-        await antiflood_status_cache.set(f"flood_on:{chat_id}", False, ttl=60)
-    await antiflood_settings_cache.delete(f"antiflood_settings:{chat_id}")
-
-
-async def _set_antispam(chat_id: int, enabled: bool):
-    if enabled:
-        await db.vanitas.delete_one({"chat_id": chat_id})
-    else:
-        await atomic_upsert(
-            db.vanitas, {"chat_id": chat_id}, {"$setOnInsert": {"chat_id": chat_id}}
-        )
-
-
-async def _set_antichannel(chat_id: int, enabled: bool):
-    if enabled:
-        await antichannelmode_on(chat_id)
-    else:
-        await antichannelmode_off(chat_id)
-
-
-async def _set_chatbot(chat_id: int, enabled: bool):
-    if enabled:
-        await atomic_upsert(db.chatbotto, {"chat_id": chat_id}, {"$set": {"chat_id": chat_id}})
-    else:
-        await db.chatbotto.delete_one({"chat_id": chat_id})
-
-
-async def _set_rankings(chat_id: int, enabled: bool):
-    if enabled:
-        await atomic_upsert(
-            db.onofflevel,
-            {"chat_id": chat_id},
-            {"$set": {"chat_id": chat_id}, "$unset": {"disabled": ""}},
-        )
-    else:
-        await atomic_upsert(
-            db.onofflevel, {"chat_id": chat_id}, {"$set": {"chat_id": chat_id, "disabled": True}}
-        )
-    await _level_cache.delete(f"lvl:{chat_id}")
-
-
-async def _set_lock_bundle(chat_id: int, bundle: str):
-    if bundle == "basic":
-        targets = {"invitelink", "forward"}
-    else:
-        targets = {"invitelink", "forward", "url", "inline"}
-
-    managed = {"invitelink", "forward", "url", "inline"}
-    for lock_name in targets:
-        await lock_db(chat_id, lock_name)
-    for lock_name in managed - targets:
-        await unlock_db(chat_id, lock_name)
-
-
-async def _apply_preset(chat_id: int, preset: str):
-    await SetWelcomeMessageOnOff(chat_id, True)
-    await set_warn_mode_db(chat_id, WarnModeMap.Mute.value)
-
-    if preset == "strict":
-        await SetCaptcha(chat_id, True)
-        await _set_antiflood(chat_id, True, limit=10)
-        await set_warn_limit_db(chat_id, 3)
-        await _set_lock_bundle(chat_id, "basic")
-        await _set_antispam(chat_id, True)
-        await _set_antichannel(chat_id, False)
-        await _set_chatbot(chat_id, False)
-        await _set_rankings(chat_id, False)
-        return tr("group_onboarding.applied_strict_community")
-
-    if preset == "chill":
-        await SetCaptcha(chat_id, False)
-        await _set_antiflood(chat_id, True, limit=15)
-        await set_warn_limit_db(chat_id, 4)
-        await _set_antichannel(chat_id, False)
-        await _set_chatbot(chat_id, False)
-        await _set_rankings(chat_id, False)
-        return tr("group_onboarding.applied_chill_group")
-
-    if preset == "media":
-        await SetCaptcha(chat_id, False)
-        await _set_antiflood(chat_id, True, limit=12)
-        await set_warn_limit_db(chat_id, 4)
-        await _set_lock_bundle(chat_id, "basic")
-        await _set_antispam(chat_id, True)
-        await _set_antichannel(chat_id, True)
-        await _set_chatbot(chat_id, False)
-        await _set_rankings(chat_id, False)
-        return tr("group_onboarding.applied_media_anime_group")
-
-    await SetCaptcha(chat_id, False)
-    await _set_antiflood(chat_id, True, limit=18)
-    await set_warn_limit_db(chat_id, 5)
-    await _set_antispam(chat_id, True)
-    await _set_antichannel(chat_id, False)
-    await _set_chatbot(chat_id, True)
-    await _set_rankings(chat_id, True)
-    return tr("group_onboarding.applied_fun_group")
-
-
 def _toggle_label(prefix: str, enabled: bool) -> str:
-    return f"{prefix} Off" if enabled else f"{prefix} On"
+    return tr(
+        "group_onboarding.turn_off" if enabled else "group_onboarding.turn_on",
+        feature=prefix.lower(),
+    )
 
 
 def _toggle_state(enabled: bool) -> str:
     return "off" if enabled else "on"
 
 
+def _setup_button(chat_id, label, action, *, style=ButtonStyle.DEFAULT):
+    return InlineKeyboardButton(label, callback_data=f"onbpm:{action}:{chat_id}", style=style)
+
+
+def _setup_back_button(chat_id: int) -> InlineKeyboardButton:
+    return _setup_button(chat_id, tr("group_onboarding.back_to_setup"), "home")
+
+
 def _setup_home_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
-                    tr("group_onboarding.permissions_check"),
-                    callback_data=f"onbpm:permissions:{chat_id}",
-                ),
-                InlineKeyboardButton(
-                    tr("group_onboarding.choose_preset"),
-                    callback_data=f"onbpm:presets:{chat_id}",
-                ),
+                _setup_button(chat_id, tr("group_onboarding.permissions_check"), "permissions"),
+                _setup_button(chat_id, tr("group_onboarding.choose_preset"), "presets"),
             ],
             [
-                InlineKeyboardButton(
+                _setup_button(
+                    chat_id,
                     tr("group_onboarding.welcome_rules"),
-                    callback_data=f"onbpm:welcome:{chat_id}",
-                    style=ButtonStyle.PRIMARY,
+                    "welcome",
                 ),
-                InlineKeyboardButton(
-                    tr("group_onboarding.protection"),
-                    callback_data=f"onbpm:protection:{chat_id}",
-                ),
+                _setup_button(chat_id, tr("group_onboarding.protection"), "protection"),
             ],
             [
-                InlineKeyboardButton(
-                    tr("group_onboarding.log_channel"),
-                    callback_data=f"onbpm:logs:{chat_id}",
-                ),
-                InlineKeyboardButton(
-                    tr("group_onboarding.optional_extras"),
-                    callback_data=f"onbpm:extras:{chat_id}",
-                ),
+                _setup_button(chat_id, tr("group_onboarding.log_channel"), "logs"),
+                _setup_button(chat_id, tr("group_onboarding.optional_extras"), "extras"),
             ],
-            [
-                InlineKeyboardButton(
-                    tr("group_onboarding.summary"),
-                    callback_data=f"onbpm:summary:{chat_id}",
-                )
-            ],
+            [_setup_button(chat_id, tr("group_onboarding.summary"), "summary")],
         ]
     )
 
 
-async def _render_setup_home(client: Client, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    title = await _chat_title(client, chat_id)
+async def _render_setup_home(
+    client: Client, chat_id: int, title: str
+) -> tuple[str, InlineKeyboardMarkup]:
     text = tr(
         "group_onboarding.emilia_setup_connected_ll_keep_short_recommended_order", title=title
     )
@@ -472,10 +257,7 @@ def _permission_lines(member, items: Iterable[tuple[str, str]]) -> str:
     )
 
 
-async def _render_permissions(
-    client: Client, chat_id: int, user_id: int
-) -> tuple[str, InlineKeyboardMarkup]:
-    _, _, title, user_member, bot_member = await _resolve_setup_access(client, user_id, chat_id)
+def _render_permissions(chat_id, title, user_member, bot_member):
 
     permission_items = [
         (tr("group_onboarding.delete_messages_render_permissions"), "can_delete_messages"),
@@ -504,78 +286,56 @@ async def _render_permissions(
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
-                    tr("group_onboarding.refresh"),
-                    callback_data=f"onbpm:permissions:{chat_id}",
-                ),
-                InlineKeyboardButton(
-                    tr("group_onboarding.choose_preset"),
-                    callback_data=f"onbpm:presets:{chat_id}",
-                ),
+                _setup_button(chat_id, tr("group_onboarding.refresh"), "permissions"),
+                _setup_button(chat_id, tr("group_onboarding.choose_preset"), "presets"),
             ],
-            [
-                InlineKeyboardButton(
-                    tr("group_onboarding.back_to_setup"),
-                    callback_data=f"onbpm:home:{chat_id}",
-                    style=ButtonStyle.PRIMARY,
-                )
-            ],
+            [_setup_back_button(chat_id)],
         ]
     )
     return text, keyboard
 
 
-async def _render_presets(client: Client, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    title = await _chat_title(client, chat_id)
+async def _render_presets(
+    client: Client, chat_id: int, title: str
+) -> tuple[str, InlineKeyboardMarkup]:
     text = tr("group_onboarding.setup_2_6_choose_preset_pick_closest_starting", title=title)
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
-                    tr("group_onboarding.strict_community"),
-                    callback_data=f"onbpm:applypreset:strict:{chat_id}",
+                _setup_button(
+                    chat_id, tr("group_onboarding.strict_community"), "applypreset:strict"
                 ),
-                InlineKeyboardButton(
-                    tr("group_onboarding.chill_group"),
-                    callback_data=f"onbpm:applypreset:chill:{chat_id}",
-                ),
+                _setup_button(chat_id, tr("group_onboarding.chill_group"), "applypreset:chill"),
             ],
             [
-                InlineKeyboardButton(
-                    tr("group_onboarding.media_anime_group"),
-                    callback_data=f"onbpm:applypreset:media:{chat_id}",
+                _setup_button(
+                    chat_id, tr("group_onboarding.media_anime_group"), "applypreset:media"
                 ),
-                InlineKeyboardButton(
-                    tr("group_onboarding.fun_group"),
-                    callback_data=f"onbpm:applypreset:fun:{chat_id}",
-                ),
+                _setup_button(chat_id, tr("group_onboarding.fun_group"), "applypreset:fun"),
             ],
-            [
-                InlineKeyboardButton(
-                    tr("group_onboarding.back_to_setup"),
-                    callback_data=f"onbpm:home:{chat_id}",
-                    style=ButtonStyle.PRIMARY,
-                )
-            ],
+            [_setup_back_button(chat_id)],
         ]
     )
     return text, keyboard
 
 
-async def _render_welcome_rules(client: Client, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    title = await _chat_title(client, chat_id)
-    settings = await _get_settings(chat_id)
+async def _render_welcome_rules(
+    client: Client, chat_id: int, title: str
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await welcome_settings(chat_id)
     rows = [
         [
-            InlineKeyboardButton(
+            _setup_button(
+                chat_id,
                 _toggle_label("Welcome", settings["welcome_on"]),
-                callback_data=f"onbpm:setwelcome:{_toggle_state(settings['welcome_on'])}:{chat_id}",
+                f"setwelcome:{_toggle_state(settings['welcome_on'])}",
             ),
         ],
         [
-            InlineKeyboardButton(
+            _setup_button(
+                chat_id,
                 _toggle_label("Captcha", settings["captcha_on"]),
-                callback_data=f"onbpm:setcaptcha:{_toggle_state(settings['captcha_on'])}:{chat_id}",
+                f"setcaptcha:{_toggle_state(settings['captcha_on'])}",
             ),
         ],
     ]
@@ -590,15 +350,7 @@ async def _render_welcome_rules(client: Client, chat_id: int) -> tuple[str, Inli
                 )
             ]
         )
-    rows.append(
-        [
-            InlineKeyboardButton(
-                tr("group_onboarding.back_to_setup"),
-                callback_data=f"onbpm:home:{chat_id}",
-                style=ButtonStyle.PRIMARY,
-            )
-        ]
-    )
+    rows.append([_setup_back_button(chat_id)])
 
     text = tr(
         "group_onboarding.setup_3_6_welcome_rules_captcha_chat_welcome",
@@ -610,9 +362,10 @@ async def _render_welcome_rules(client: Client, chat_id: int) -> tuple[str, Inli
     return text, InlineKeyboardMarkup(rows)
 
 
-async def _render_protection(client: Client, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    title = await _chat_title(client, chat_id)
-    settings = await _get_settings(chat_id)
+async def _render_protection(
+    client: Client, chat_id: int, title: str
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await protection_settings(chat_id)
     text = (
         tr(
             "group_onboarding.setup_4_6_protection_chat_antiflood",
@@ -632,86 +385,62 @@ async def _render_protection(client: Client, chat_id: int) -> tuple[str, InlineK
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
+                _setup_button(
+                    chat_id,
                     _toggle_label("Antiflood", settings["flood_on"]),
-                    callback_data=f"onbpm:setaf:{_toggle_state(settings['flood_on'])}:{chat_id}",
+                    f"setaf:{_toggle_state(settings['flood_on'])}",
                 ),
             ],
             [
-                InlineKeyboardButton(
-                    tr("group_onboarding.warn_limit_3"),
-                    callback_data=f"onbpm:setwarn:3:{chat_id}",
-                ),
-                InlineKeyboardButton(
-                    tr("group_onboarding.warn_limit_5"),
-                    callback_data=f"onbpm:setwarn:5:{chat_id}",
-                ),
+                _setup_button(chat_id, tr("group_onboarding.warn_limit_3"), "setwarn:3"),
+                _setup_button(chat_id, tr("group_onboarding.warn_limit_5"), "setwarn:5"),
             ],
             [
-                InlineKeyboardButton(
-                    tr("group_onboarding.basic_locks"),
-                    callback_data=f"onbpm:setlocks:basic:{chat_id}",
-                ),
-                InlineKeyboardButton(
-                    tr("group_onboarding.strict_locks"),
-                    callback_data=f"onbpm:setlocks:strict:{chat_id}",
-                ),
+                _setup_button(chat_id, tr("group_onboarding.basic_locks"), "setlocks:basic"),
+                _setup_button(chat_id, tr("group_onboarding.strict_locks"), "setlocks:strict"),
             ],
             [
-                InlineKeyboardButton(
+                _setup_button(
+                    chat_id,
                     _toggle_label("Anti-Spam", settings["antispam_on"]),
-                    callback_data=f"onbpm:setspam:{_toggle_state(settings['antispam_on'])}:{chat_id}",
+                    f"setspam:{_toggle_state(settings['antispam_on'])}",
                 ),
             ],
             [
-                InlineKeyboardButton(
+                _setup_button(
+                    chat_id,
                     _toggle_label("Anti-Channel", settings["antichannel_on"]),
-                    callback_data=f"onbpm:setchannel:{_toggle_state(settings['antichannel_on'])}:{chat_id}",
+                    f"setchannel:{_toggle_state(settings['antichannel_on'])}",
                 ),
             ],
-            [
-                InlineKeyboardButton(
-                    tr("group_onboarding.back_to_setup"),
-                    callback_data=f"onbpm:home:{chat_id}",
-                    style=ButtonStyle.PRIMARY,
-                )
-            ],
+            [_setup_back_button(chat_id)],
         ]
     )
     return text, keyboard
 
 
-async def _render_logs(client: Client, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    title = await _chat_title(client, chat_id)
-    settings = await _get_settings(chat_id)
+async def _render_logs(
+    client: Client, chat_id: int, title: str
+) -> tuple[str, InlineKeyboardMarkup]:
+    log_channel = await get_set_channel(chat_id)
     text = tr(
         "group_onboarding.setup_5_6_log_channel_chat_current_log",
         title=title,
-        log_channel=settings["log_channel"] or "Not Set",
+        log_channel=log_channel or "Not Set",
     )
     keyboard = InlineKeyboardMarkup(
         [
-            [
-                InlineKeyboardButton(
-                    tr("group_onboarding.refresh"),
-                    callback_data=f"onbpm:logs:{chat_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    tr("group_onboarding.back_to_setup"),
-                    callback_data=f"onbpm:home:{chat_id}",
-                    style=ButtonStyle.PRIMARY,
-                )
-            ],
+            [_setup_button(chat_id, tr("group_onboarding.refresh"), "logs")],
+            [_setup_back_button(chat_id)],
         ]
     )
     return text, keyboard
 
 
-async def _render_extras(client: Client, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    title = await _chat_title(client, chat_id)
-    settings = await _get_settings(chat_id)
+async def _render_extras(
+    client: Client, chat_id: int, title: str
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await extras_settings(chat_id)
     text = tr(
         "group_onboarding.setup_6_6_optional_extras_chat_chatbot_rankings",
         title=title,
@@ -723,32 +452,29 @@ async def _render_extras(client: Client, chat_id: int) -> tuple[str, InlineKeybo
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
+                _setup_button(
+                    chat_id,
                     _toggle_label("Chatbot", settings["chatbot_on"]),
-                    callback_data=f"onbpm:setchatbot:{_toggle_state(settings['chatbot_on'])}:{chat_id}",
+                    f"setchatbot:{_toggle_state(settings['chatbot_on'])}",
                 ),
             ],
             [
-                InlineKeyboardButton(
+                _setup_button(
+                    chat_id,
                     _toggle_label("Rankings", settings["rankings_on"]),
-                    callback_data=f"onbpm:setrank:{_toggle_state(settings['rankings_on'])}:{chat_id}",
+                    f"setrank:{_toggle_state(settings['rankings_on'])}",
                 ),
             ],
-            [
-                InlineKeyboardButton(
-                    tr("group_onboarding.back_to_setup"),
-                    callback_data=f"onbpm:home:{chat_id}",
-                    style=ButtonStyle.PRIMARY,
-                )
-            ],
+            [_setup_back_button(chat_id)],
         ]
     )
     return text, keyboard
 
 
-async def _render_summary(client: Client, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    title = await _chat_title(client, chat_id)
-    settings = await _get_settings(chat_id)
+async def _render_summary(
+    client: Client, chat_id: int, title: str
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await summary_settings(chat_id)
     text = tr(
         "group_onboarding.setup_summary_chat_welcome_rules_captcha_antiflood_warn",
         title=title,
@@ -764,34 +490,20 @@ async def _render_summary(client: Client, chat_id: int) -> tuple[str, InlineKeyb
     )
     keyboard = InlineKeyboardMarkup(
         [
-            [
-                InlineKeyboardButton(
-                    tr("group_onboarding.back_to_setup"),
-                    callback_data=f"onbpm:home:{chat_id}",
-                    style=ButtonStyle.PRIMARY,
-                )
-            ],
+            [_setup_back_button(chat_id)],
         ]
     )
     return text, keyboard
 
 
-async def _render_setup_screen(client: Client, chat_id: int, screen: str, user_id: int):
-    if screen == "permissions":
-        return await _render_permissions(client, chat_id, user_id)
-    if screen == "presets":
-        return await _render_presets(client, chat_id)
-    if screen == "welcome":
-        return await _render_welcome_rules(client, chat_id)
-    if screen == "protection":
-        return await _render_protection(client, chat_id)
-    if screen == "logs":
-        return await _render_logs(client, chat_id)
-    if screen == "extras":
-        return await _render_extras(client, chat_id)
-    if screen == "summary":
-        return await _render_summary(client, chat_id)
-    return await _render_setup_home(client, chat_id)
+_SETUP_SCREENS = {
+    "presets": _render_presets,
+    "welcome": _render_welcome_rules,
+    "protection": _render_protection,
+    "logs": _render_logs,
+    "extras": _render_extras,
+    "summary": _render_summary,
+}
 
 
 async def _render_starter_home(client: Client, chat_id: int):
@@ -891,7 +603,7 @@ async def _delete_later(client: Client, chat_id: int, message_id: int, delay: in
 
 async def send_group_onboarding(client: Client, chat_id: int):
     has_rules = bool(await get_rules(chat_id))
-    text = tr("group_onboarding.hi_m_thanks_adding_ll_keep_short_can", bot_name=Config.BOT_NAME)
+    text = tr("group_onboarding.hi_m_thanks_adding_ll_keep_short_can", bot_name=bot_name(client))
     return await client.send_message(
         chat_id=chat_id,
         text=text,
@@ -907,7 +619,7 @@ async def onboarding_redirect(client: Client, message, chat_id: int):
         return
 
     await connectDB(message.from_user.id, chat_id)
-    text, keyboard = await _render_setup_home(client, chat_id)
+    text, keyboard = await _render_setup_home(client, chat_id, title)
     await message.reply_text(
         text,
         reply_markup=keyboard,
@@ -972,6 +684,20 @@ async def group_guide_callback(client: Client, callback_query: CallbackQuery):
     await callback_query.answer(tr("group_onboarding.i_will_hide_this_guide_in_1"))
 
 
+_SETUP_TOGGLES = {
+    "setwelcome": (SetWelcomeMessageOnOff, "group_onboarding.welcome", "welcome"),
+    "setcaptcha": (SetCaptcha, "group_onboarding.captcha", "welcome"),
+    "setaf": (_set_antiflood, "group_onboarding.antiflood", "protection"),
+    "setspam": (set_antispam_enabled, "group_onboarding.anti_spam", "protection"),
+    "setchannel": (_set_antichannel, "group_onboarding.anti_channel", "protection"),
+    "setchatbot": (_set_chatbot, "group_onboarding.chatbot", "extras"),
+    "setrank": (_set_rankings, "group_onboarding.rankings", "extras"),
+}
+_RESTRICT_ACTIONS = {"setcaptcha", "setaf", "setspam", "setchannel", "applypreset"}
+_CHANGE_INFO_ACTIONS = {"setwelcome", "setwarn", "setlocks", "setchatbot", "setrank"}
+_DELETE_ACTIONS = {"setaf", "setlocks", "setchannel", "applypreset"}
+
+
 @callbackquery(filters=filters.regex("^onbpm:"), access=CallbackAccess(public=True))
 async def onboarding_pm_callback(client: Client, callback_query: CallbackQuery):
     if callback_query.message.chat.type != ChatType.PRIVATE:
@@ -986,151 +712,61 @@ async def onboarding_pm_callback(client: Client, callback_query: CallbackQuery):
     user_id = callback_query.from_user.id
 
     privilege = None
-    if action in {"setwelcome", "setwarn", "setlocks", "setchatbot", "setrank"}:
+    if action in _CHANGE_INFO_ACTIONS:
         privilege = "can_change_info"
-    elif action in {"setcaptcha", "setaf", "setspam", "setchannel", "applypreset"}:
+    elif action in _RESTRICT_ACTIONS:
         privilege = "can_restrict_members"
 
-    ok, reason, title, _, bot_member = await _resolve_setup_access(
+    ok, reason, title, user_member, bot_member = await _resolve_setup_access(
         client, user_id, chat_id, required_privilege=privilege
     )
     if not ok:
         await callback_query.answer(reason, show_alert=True)
         return
 
-    if action == "applypreset":
-        if not member_has_permission(bot_member, "can_restrict_members"):
+    for actions, bot_privilege in (
+        (_RESTRICT_ACTIONS, "can_restrict_members"),
+        (_DELETE_ACTIONS, "can_delete_messages"),
+    ):
+        if action in actions and not member_has_permission(bot_member, bot_privilege):
             await callback_query.answer(
-                _bot_permission_error(title, "can_restrict_members"), show_alert=True
+                _bot_permission_error(title, bot_privilege), show_alert=True
             )
             return
-        if not member_has_permission(bot_member, "can_delete_messages"):
-            await callback_query.answer(
-                _bot_permission_error(title, "can_delete_messages"), show_alert=True
-            )
-            return
-        preset = data[2]
-        result = await _apply_preset(chat_id, preset)
-        await callback_query.answer(result)
-        text, keyboard = await _render_welcome_rules(client, chat_id)
-        await _safe_edit(callback_query, text, keyboard)
-        return
 
-    if action == "setwelcome":
+    screen, answer = action, None
+    if action in _SETUP_TOGGLES:
+        setter, reply, screen = _SETUP_TOGGLES[action]
         enabled = data[2] == "on"
-        await SetWelcomeMessageOnOff(chat_id, enabled)
-        await callback_query.answer(tr("group_onboarding.welcome", enabled=_bool_text(enabled)))
-        text, keyboard = await _render_welcome_rules(client, chat_id)
-        await _safe_edit(callback_query, text, keyboard)
-        return
-
-    if action == "setcaptcha":
-        if not member_has_permission(bot_member, "can_restrict_members"):
-            await callback_query.answer(
-                _bot_permission_error(title, "can_restrict_members"), show_alert=True
-            )
-            return
-        enabled = data[2] == "on"
-        await SetCaptcha(chat_id, enabled)
-        await callback_query.answer(tr("group_onboarding.captcha", enabled=_bool_text(enabled)))
-        text, keyboard = await _render_welcome_rules(client, chat_id)
-        await _safe_edit(callback_query, text, keyboard)
-        return
-
-    if action == "setaf":
-        if not member_has_permission(bot_member, "can_restrict_members"):
-            await callback_query.answer(
-                _bot_permission_error(title, "can_restrict_members"), show_alert=True
-            )
-            return
-        if not member_has_permission(bot_member, "can_delete_messages"):
-            await callback_query.answer(
-                _bot_permission_error(title, "can_delete_messages"), show_alert=True
-            )
-            return
-        enabled = data[2] == "on"
-        await _set_antiflood(chat_id, enabled)
-        await callback_query.answer(tr("group_onboarding.antiflood", enabled=_bool_text(enabled)))
-        text, keyboard = await _render_protection(client, chat_id)
-        await _safe_edit(callback_query, text, keyboard)
-        return
-
-    if action == "setwarn":
+        await setter(chat_id, enabled)
+        answer = tr(reply, enabled=_bool_text(enabled))
+    elif action == "applypreset":
+        answer = await _apply_preset(chat_id, data[2])
+        screen = "welcome"
+    elif action == "setwarn":
         limit_value = int(data[2])
         await set_warn_limit_db(chat_id, limit_value)
-        await callback_query.answer(tr("group_onboarding.warn_limit_set", limit_value=limit_value))
-        text, keyboard = await _render_protection(client, chat_id)
-        await _safe_edit(callback_query, text, keyboard)
-        return
-
-    if action == "setlocks":
-        if not member_has_permission(bot_member, "can_delete_messages"):
-            await callback_query.answer(
-                _bot_permission_error(title, "can_delete_messages"), show_alert=True
-            )
-            return
+        answer = tr("group_onboarding.warn_limit_set", limit_value=limit_value)
+        screen = "protection"
+    elif action == "setlocks":
         bundle = data[2]
         await _set_lock_bundle(chat_id, bundle)
-        await callback_query.answer(
-            tr("group_onboarding.basic_locks_applied")
+        answer = tr(
+            "group_onboarding.basic_locks_applied"
             if bundle == "basic"
-            else tr("group_onboarding.strict_locks_applied")
+            else "group_onboarding.strict_locks_applied"
         )
-        text, keyboard = await _render_protection(client, chat_id)
-        await _safe_edit(callback_query, text, keyboard)
-        return
+        screen = "protection"
 
-    if action == "setspam":
-        if not member_has_permission(bot_member, "can_restrict_members"):
-            await callback_query.answer(
-                _bot_permission_error(title, "can_restrict_members"), show_alert=True
-            )
-            return
-        enabled = data[2] == "on"
-        await _set_antispam(chat_id, enabled)
-        await callback_query.answer(tr("group_onboarding.anti_spam", enabled=_bool_text(enabled)))
-        text, keyboard = await _render_protection(client, chat_id)
-        await _safe_edit(callback_query, text, keyboard)
-        return
-
-    if action == "setchannel":
-        if not member_has_permission(bot_member, "can_restrict_members"):
-            await callback_query.answer(
-                _bot_permission_error(title, "can_restrict_members"), show_alert=True
-            )
-            return
-        if not member_has_permission(bot_member, "can_delete_messages"):
-            await callback_query.answer(
-                _bot_permission_error(title, "can_delete_messages"), show_alert=True
-            )
-            return
-        enabled = data[2] == "on"
-        await _set_antichannel(chat_id, enabled)
-        await callback_query.answer(
-            tr("group_onboarding.anti_channel", enabled=_bool_text(enabled))
-        )
-        text, keyboard = await _render_protection(client, chat_id)
-        await _safe_edit(callback_query, text, keyboard)
-        return
-
-    if action == "setchatbot":
-        enabled = data[2] == "on"
-        await _set_chatbot(chat_id, enabled)
-        await callback_query.answer(tr("group_onboarding.chatbot", enabled=_bool_text(enabled)))
-        text, keyboard = await _render_extras(client, chat_id)
-        await _safe_edit(callback_query, text, keyboard)
-        return
-
-    if action == "setrank":
-        enabled = data[2] == "on"
-        await _set_rankings(chat_id, enabled)
-        await callback_query.answer(tr("group_onboarding.rankings", enabled=_bool_text(enabled)))
-        text, keyboard = await _render_extras(client, chat_id)
-        await _safe_edit(callback_query, text, keyboard)
-        return
-
-    await callback_query.answer()
-    text, keyboard = await _render_setup_screen(client, chat_id, action, user_id)
+    if answer is None:
+        await callback_query.answer()
+    else:
+        await callback_query.answer(answer)
+    if screen == "permissions":
+        text, keyboard = _render_permissions(chat_id, title, user_member, bot_member)
+    else:
+        render = _SETUP_SCREENS.get(screen, _render_setup_home)
+        text, keyboard = await render(client, chat_id, title)
     await _safe_edit(callback_query, text, keyboard)
 
 

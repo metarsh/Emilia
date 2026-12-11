@@ -34,11 +34,6 @@ from Emilia.utils.message_actor import actor_id, actor_name
 async def autoapprove_cmd(client, message):
     chat_id = effective_chat_id(message)
 
-    if not await bot_has_permission(
-        message, chat_id=chat_id, privileges="can_invite_users", fresh=True, silent=False
-    ):
-        return
-
     if not await user_has_permission(
         message, chat_id=chat_id, privileges="can_restrict_members", fresh=True, silent=False
     ):
@@ -62,6 +57,11 @@ async def autoapprove_cmd(client, message):
                 valid_modes="`, `".join(valid_modes),
             )
         )
+
+    if mode != "off" and not await bot_has_permission(
+        message, chat_id=chat_id, privileges="can_invite_users", fresh=True
+    ):
+        return
 
     await set_autoapprove_mode(chat_id, mode)
     await message.reply(tr("autoapprove.successfully_set_autoapprove_mode", mode=mode))
@@ -189,9 +189,8 @@ async def autoapprove_handler(client: Client, request: ChatJoinRequest):
                     user_name=request.from_user.first_name,
                     chat_title=request.chat.title,
                 ),
-                reply_markup=keyboard,
             )
-            if not await captcha.bind_prompt(challenge, sent):
+            if not await captcha.publish_prompt(challenge, sent, keyboard):
                 await sent.delete()
     except (UserIsBlocked, PeerIdInvalid):
         await captcha.remove(challenge)

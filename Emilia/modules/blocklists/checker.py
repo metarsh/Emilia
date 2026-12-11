@@ -1,8 +1,14 @@
+import asyncio
+import html
 import re
-import time
-from asyncio import sleep
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
+from pyrogram.enums import ChatType, ParseMode
+from pyrogram.errors import MessageDeleteForbidden
+
+from Emilia.database.blocklists import (
+    BlocklistModeMap as Mode,
+)
 from Emilia.database.blocklists import (
     get_blocklist_reason,
     getblocklistMessageDelete,
@@ -10,10 +16,10 @@ from Emilia.database.blocklists import (
 )
 from Emilia.locales import tr
 from Emilia.modules.warnings.warn import warn
-from Emilia.utils.chat_status import bot_has_permission
+from Emilia.utils.chat_status import member_has_permission
 from Emilia.utils.decorators import log_to_channel
 from Emilia.utils.message_actor import actor_user
-from Emilia.utils.restrictions import restrict_member
+from Emilia.utils.restrictions import kick_member, restrict_member
 from Emilia.utils.time import convert_time
 
 _ACTION_TAG_RE = re.compile(r"\{([^{}]+)\}")
@@ -63,21 +69,21 @@ def _extract_override_from_reason(
         time_token = parts[1] if len(parts) >= 2 else None
 
         if action == "warn":
-            override_mode, override_time = 5, None
+            override_mode, override_time = Mode.warn, None
         elif action == "ban":
-            override_mode, override_time = 2, None
+            override_mode, override_time = Mode.ban, None
         elif action == "mute":
-            override_mode, override_time = 3, None
+            override_mode, override_time = Mode.mute, None
         elif action == "kick":
-            override_mode, override_time = 4, None
+            override_mode, override_time = Mode.kick, None
         elif action == "tban":
             secs = _parse_time_token_to_seconds(time_token or "")
             if secs is not None:
-                override_mode, override_time = 6, secs
+                override_mode, override_time = Mode.tban, secs
         elif action == "tmute":
             secs = _parse_time_token_to_seconds(time_token or "")
             if secs is not None:
-                override_mode, override_time = 7, secs
+                override_mode, override_time = Mode.tmute, secs
 
     # Strip recognized tags from the visible reason
     def _strip_tag(m: re.Match) -> str:
@@ -91,158 +97,70 @@ def _extract_override_from_reason(
 
 
 @log_to_channel
-async def blocklist_action(client, message, blocklist_word):
-    chat_id = message.chat.id
-    if actor_user(message) is None:
-        # Can't apply admin actions to sender chats (channels); just delete if
-        # enabled.
-        if await getblocklistMessageDelete(chat_id) and await bot_has_permission(
-            message, privileges="can_delete_messages", silent=True
-        ):
+async def blocklist_action(client, message, blocklist_word, bot_member):
+    chat = message.chat
+    user = actor_user(message)
+    delete = member_has_permission(
+        bot_member, "can_delete_messages"
+    ) and await getblocklistMessageDelete(chat.id)
+    if user is None:
+        if delete:
             await message.delete()
         return
 
-    user_id = message.from_user.id
-
-    reason = await get_blocklist_reason(chat_id, blocklist_word)
+    reason, (mode, duration, default_reason) = await asyncio.gather(
+        get_blocklist_reason(chat.id, blocklist_word), getblocklistmode(chat.id)
+    )
     override_mode, override_time, cleaned_reason = _extract_override_from_reason(reason)
+    if override_mode is not None:
+        mode, duration = override_mode, override_time
 
-    blocklist_mode, blocklist_time, dreason = await getblocklistmode(chat_id)
-
-    # Choose reason text (override tag removed) or fall back to default.
-    if cleaned_reason is not None:
-        reason = cleaned_reason
-    else:
-        if dreason is None:
-            reason = tr(
-                "checker.automated_blocklist_action_due_match", blocklist_word=blocklist_word
-            )
+    audit = None
+    if mode != Mode.nothing and member_has_permission(bot_member, "can_restrict_members"):
+        reason = (
+            cleaned_reason
+            or default_reason
+            or tr("checker.automated_blocklist_action_due_match", blocklist_word=blocklist_word)
+        )
+        if mode == Mode.warn:
+            await warn(client, message, reason, warn_user=message)
         else:
-            reason = dreason
-
-    # Override per-filter action if present; otherwise use chat-level mode.
-    action_mode = override_mode if override_mode is not None else blocklist_mode
-    action_time = override_time if override_mode is not None else blocklist_time
-
-    if action_mode == 1:
-        if await getblocklistMessageDelete(chat_id):
-            await message.delete()
-        return
-
-    elif action_mode == 2:
-        await client.ban_chat_member(chat_id, user_id)
-        await message.reply(
-            tr(
-                "checker.user_banned_reason",
-                user_mention=message.from_user.mention,
-                reason=reason,
-            )
-        )
-
-        if await getblocklistMessageDelete(chat_id):
-            await message.delete()
-
-        return "BLOCKLIST_BAN", user_id, message.from_user.first_name
-
-    elif action_mode == 3:
-        await restrict_member(chat_id, user_id, client=client)
-        await message.reply(
-            tr(
-                "checker.user_muted_now_reason",
-                user_mention=message.from_user.mention,
-                reason=reason,
-            )
-        )
-
-        if await getblocklistMessageDelete(chat_id):
-            await message.delete()
-
-        return "BLOCKLIST_MUTE", user_id, message.from_user.first_name
-
-    elif action_mode == 4:
-        await client.ban_chat_member(
-            chat_id,
-            user_id,
-            # wait 60 seconds in case of server goes down at unbanning time
-            int(time.time()) + 60,
-        )
-        await message.reply(
-            tr(
-                "checker.user_has_kicked_reason",
-                user_mention=message.from_user.mention,
-                reason=reason,
-            )
-        )
-
-        if await getblocklistMessageDelete(chat_id):
-            await message.delete()
-
-        # Unbanning proceess and wait 5 sec to give server to kick user first
-        await sleep(5)
-        await client.unban_chat_member(chat_id, user_id)
-        return "BLOCKLIST_KICK", user_id, message.from_user.first_name
-
-    elif action_mode == 5:
-        await warn(client, message, reason, warn_user=message)
-
-        if await getblocklistMessageDelete(chat_id):
-            await message.delete()
-
-    elif action_mode == 6:
-        if not action_time:
-            # If time is missing/invalid, fall back to permanent ban.
-            await client.ban_chat_member(chat_id, user_id)
-            await message.reply(
-                tr(
-                    "checker.user_banned_reason",
-                    user_mention=message.from_user.mention,
-                    reason=reason,
+            audit, key = await _apply_sanction(client, chat, user.id, mode, duration)
+            if key:
+                await message.reply_text(
+                    tr(
+                        key,
+                        user_mention=user.mention(style=ParseMode.HTML),
+                        reason=html.escape(reason),
+                    ),
+                    parse_mode=ParseMode.HTML,
                 )
-            )
-            if await getblocklistMessageDelete(chat_id):
-                await message.delete()
-            return "BLOCKLIST_BAN", user_id, message.from_user.first_name
-
-        until_date = datetime.now() + timedelta(seconds=int(action_time))
-        await client.ban_chat_member(chat_id=chat_id, user_id=user_id, until_date=until_date)
-        await message.reply(
-            tr(
-                "checker.user_temporarily_banned_reason",
-                user_mention=message.from_user.mention,
-                reason=reason,
-            )
-        )
-
-        if await getblocklistMessageDelete(chat_id):
+    if delete:
+        try:
             await message.delete()
-        return "BLOCKLIST_TEMPBAN", user_id, message.from_user.first_name
+        except MessageDeleteForbidden:
+            pass
+    if audit:
+        return audit, user.id, user.first_name
 
-    elif action_mode == 7:
-        if not action_time:
-            # If time is missing/invalid, fall back to permanent mute.
-            await restrict_member(chat_id, user_id, client=client)
-            await message.reply(
-                tr(
-                    "checker.user_muted_now_reason",
-                    user_mention=message.from_user.mention,
-                    reason=reason,
-                )
-            )
-            if await getblocklistMessageDelete(chat_id):
-                await message.delete()
-            return "BLOCKLIST_MUTE", user_id, message.from_user.first_name
 
-        until_date = datetime.now() + timedelta(seconds=int(action_time))
-        until_ts = int(until_date.timestamp())
-        await restrict_member(chat_id, user_id, until_date=until_ts, client=client)
-        await message.reply(
-            tr(
-                "checker.user_temporarily_muted_reason",
-                user_mention=message.from_user.mention,
-                reason=reason,
-            )
-        )
-
-        if await getblocklistMessageDelete(chat_id):
-            await message.delete()
-        return "BLOCKLIST_TEMPMUTE", user_id, message.from_user.first_name
+async def _apply_sanction(client, chat, user_id, mode, duration):
+    if mode == Mode.kick or (mode in {Mode.ban, Mode.tban} and chat.type == ChatType.GROUP):
+        await kick_member(client, chat.id, user_id, chat_type=chat.type)
+        return "BLOCKLIST_KICK", "checker.user_has_kicked_reason"
+    if mode == Mode.ban:
+        await client.ban_chat_member(chat.id, user_id)
+        return "BLOCKLIST_BAN", "checker.user_banned_reason"
+    if mode == Mode.mute and chat.type == ChatType.SUPERGROUP:
+        await restrict_member(chat.id, user_id, client=client)
+        return "BLOCKLIST_MUTE", "checker.user_muted_now_reason"
+    if mode in {Mode.tban, Mode.tmute} and chat.type == ChatType.SUPERGROUP:
+        if not isinstance(duration, int) or not 60 <= duration < 366 * 86400:
+            raise ValueError("Invalid stored blocklist sanction duration")
+        until = datetime.now(UTC) + timedelta(seconds=duration)
+        if mode == Mode.tban:
+            await client.ban_chat_member(chat.id, user_id, until_date=until)
+            return "BLOCKLIST_TEMPBAN", "checker.user_temporarily_banned_reason"
+        await restrict_member(chat.id, user_id, until_date=until, client=client)
+        return "BLOCKLIST_TEMPMUTE", "checker.user_temporarily_muted_reason"
+    return None, None

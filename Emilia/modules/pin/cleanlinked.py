@@ -2,9 +2,7 @@ import html
 
 from Emilia.custom_filter import command
 from Emilia.database.pin import (
-    antichannelpin_db,
     cleanlinked_db,
-    get_antichannelpin,
     get_cleanlinked,
 )
 from Emilia.locales import tr
@@ -25,13 +23,12 @@ async def cleanlinked(client, message):
     if not await check_admins(message, privileges="can_delete_messages"):
         return
 
-    if len(message.text.split()) >= 2:
-        args = message.text.split()[1]
+    words = message.text.split()
+    if len(words) >= 2:
+        args = words[1]
         if args in CLEAN_LINKED_TRUE:
-            ANTICHANNEL_PIN = await get_antichannelpin(chat_id)
-            if ANTICHANNEL_PIN:
+            if await cleanlinked_db(chat_id, True):
                 await message.reply(tr("cleanlinked.i_ve_disabled_antichannelpin_do_pininfo_to"))
-                await antichannelpin_db(chat_id, False)
 
             await message.reply(
                 tr(
@@ -39,16 +36,14 @@ async def cleanlinked(client, message):
                     chat_title=html.escape(chat_title),
                 )
             )
-            await cleanlinked_db(chat_id, True)
-
         elif args in CLEAN_LINKED_FALSE:
+            await cleanlinked_db(chat_id, False)
             await message.reply(
                 tr(
                     "cleanlinked.disabled_linked_channel_post_deletion",
                     chat_title=html.escape(chat_title),
                 )
             )
-            await cleanlinked_db(chat_id, False)
 
         else:
             await message.reply(tr("errors.invalid_toggle"))

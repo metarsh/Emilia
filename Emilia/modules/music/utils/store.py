@@ -1,6 +1,7 @@
 from Emilia.config import Config
 from Emilia.services.music_queue import edit_queue, read_queue, tag_tracks
 from Emilia.utils.cache import SimpleCache
+from Emilia.utils.json_codec import decode_json, encode_json
 
 QUEUE_TTL = 7200  # live player state expires if a chat goes idle (2h)
 FILE_TTL = 60 * 60 * 24 * 365 * 10  # Retain cached Telegram file IDs for ten years.
@@ -24,8 +25,6 @@ music_menu = SimpleCache(
 async def get_active_media_paths() -> set[str]:
     import os
 
-    import orjson
-
     from Emilia.application import redis_client
 
     paths = set()
@@ -34,11 +33,11 @@ async def get_active_media_paths() -> set[str]:
         for raw in await redis_client.mget(keys):
             if raw is None:
                 continue
-            data = orjson.loads(raw)
+            data = decode_json(raw)
             tracks = data if isinstance(data, list) else [data]
             for track in tracks:
                 if isinstance(track, str):
-                    track = orjson.loads(track)
+                    track = decode_json(track)
                 if isinstance(track, dict) and track.get("file_path"):
                     paths.add(os.path.abspath(track["file_path"]))
 
@@ -125,8 +124,6 @@ async def clear_autoplay_queue(chat_id):
 
 
 async def clear_queue(chat_id):
-    import orjson
-
     from Emilia.application import redis_client
 
     keys = (_qkey(chat_id), _nkey(chat_id), _aqkey(chat_id))
@@ -135,7 +132,7 @@ async def clear_queue(chat_id):
     for key in keys:
         music_state._invalidate(key)
         pipe.publish(
-            music_state._channel_name, orjson.dumps({"i": music_state._instance_id, "k": key})
+            music_state._channel_name, encode_json({"i": music_state._instance_id, "k": key})
         )
     try:
         await pipe.execute()

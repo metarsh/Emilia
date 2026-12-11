@@ -1,6 +1,7 @@
 import html
 from functools import wraps
 
+from pymongo.errors import PyMongoError
 from pyrogram.enums import ParseMode
 
 from Emilia.database.disable import get_disabled, get_disabledel, set_commands_state
@@ -37,13 +38,19 @@ def disable(func):
         text = message.text or message.caption or ""
         if not text.split():
             return
-        if await is_user_admin(message, silent=True):
-            return await func(client, message)
         if not message.command:
+            if await is_user_admin(message, silent=True):
+                return await func(client, message)
             return
         command = message.command[0].lower()
         chat_id = effective_chat_id(message)
-        if command in await get_disabled(chat_id):
+        try:
+            blocked = command in await get_disabled(chat_id)
+        except PyMongoError:
+            if await is_user_admin(message, silent=True):
+                return await func(client, message)
+            raise
+        if blocked and not await is_user_admin(message, silent=True):
             if (
                 chat_id == message.chat.id
                 and await get_disabledel(chat_id)

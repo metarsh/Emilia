@@ -1,36 +1,28 @@
+"""Create a music assistant session interactively in memory and print the result once."""
+
 import asyncio
-import os
+from getpass import getpass
 
-# checks if pyrogram is installed or not
-try:
-	import pyrogram
-except:
-	print("\nPyrogram Not Found! Installing it via pip...")
-	os.system("pip install pyrogram")
-	print("\nPyrogram Installed Successfully!")
+from pyrogram import Client
 
-# imports pyrogram client
-from pyrogram import Client as c
-
-# clears screen for better looks
-os.system("clear")
-
-print("\nPyrogram Session String Generator\n")
-print(f"\nYou can get ID and Hash on the official telegram website.\n")
-
-# input fields for api id and hash
-API_ID = input("\nEnter Your API_ID:\n > ")
-API_HASH = input("\nEnter Your API_HASH:\n > ")
-
-print("\n\n Enter Telegram Phone number when asked.\n\n")
-
-i = c(":memory:", api_id=API_ID, api_hash=API_HASH)
 
 async def main():
-	await i.start()
-	ss = await i.export_session_string()
-	print("\nHERE IS YOUR SESSION STRING/ID, COPY IT, DON'T SHARE!!\n")
-	print(f"\n{ss}\n")
+    print("Get your Telegram API ID and hash at https://my.telegram.org.")
+    api_id = int(input("Telegram API ID: ").strip())
+    api_hash = getpass("Telegram API hash: ").strip()
+
+    async with Client(
+        "emilia_setup",
+        api_id=api_id,
+        api_hash=api_hash,
+        in_memory=True,
+        no_updates=True,
+    ) as client:
+        session = await client.export_session_string()
+
+    print("Copy this session string into SESSION_STRING in your private .env.")
+    print(session)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

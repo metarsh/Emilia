@@ -29,3 +29,19 @@ class ManagedScheduler(AsyncIOScheduler):
             await asyncio.gather(*pending, return_exceptions=True)
         finally:
             self.remove_listener(on_shutdown)
+
+
+def register_jobs(scheduler, main_bot):
+    from Emilia.services.birthday import check_birthdays
+    from Emilia.services.nightmode import close_nightmode, start_nightmode
+    from Emilia.utils.anime import remove_down_path_files, remove_useless_elements
+
+    scheduler.add_job(
+        start_nightmode, "cron", id="nightmode.close", hour=23, minute=59, args=[main_bot]
+    )
+    scheduler.add_job(
+        close_nightmode, "cron", id="nightmode.open", hour=6, minute=1, args=[main_bot]
+    )
+    scheduler.add_job(check_birthdays, "cron", id="birthday.deliver", hour=0, minute=0)
+    scheduler.add_job(remove_useless_elements, "interval", id="anime.cleanup_cache", minutes=3)
+    scheduler.add_job(remove_down_path_files, "interval", id="anime.cleanup_downloads", minutes=5)

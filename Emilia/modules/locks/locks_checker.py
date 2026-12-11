@@ -7,7 +7,7 @@ from Emilia.database.locks import get_allowlist as _get_allowlist_cached
 from Emilia.database.locks import get_locks as _get_locks_cached
 from Emilia.database.locks import lockwarns_db as _get_lockwarns
 from Emilia.locales import tr
-from Emilia.modules.locks import lock_map
+from Emilia.modules.locks.lock_map import LocksMap as Lock
 from Emilia.modules.warnings.warn import warn
 from Emilia.utils.allowlist import (
     extract_message_urls,
@@ -16,16 +16,19 @@ from Emilia.utils.allowlist import (
     sender_is_allowlisted,
 )
 from Emilia.utils.chat_status import (
+    can_restrict_member,
     check_bot,
     get_chat_member_cached,
-    is_user_admin,
+    member_has_permission,
     member_is_present,
 )
+from Emilia.utils.client_context import bot_id
 from Emilia.utils.custom_emoji import extract_emojipack_tokens
 from Emilia.utils.forward_origin import fwd_chat, fwd_date, fwd_user
 from Emilia.utils.linked_chat import is_linked_forward
-from Emilia.utils.message_actor import actor_id, actor_user, sender_entity
+from Emilia.utils.message_actor import actor_id, actor_user, is_anonymous_admin, sender_entity
 from Emilia.utils.reaction_updates import enforce_guestbot_lock
+from Emilia.utils.restrictions import kick_member
 
 PHONE_REGEX = re.compile(r"[\+\(]?[1-9][0-9 .\-\(\)]{8,}[0-9]")
 EMAIL_REGEX = re.compile(r"[a-z0-9\.\-+_]+@[a-z0-9\.\-+_]+\.[a-z]+", re.IGNORECASE)
@@ -33,251 +36,186 @@ EMAIL_REGEX = re.compile(r"[a-z0-9\.\-+_]+@[a-z0-9\.\-+_]+\.[a-z]+", re.IGNORECA
 RTL_CHAR_REGEX = re.compile(r"[\u0590-\u08FF\uFB1D-\uFDFD\uFE70-\uFEFC]")
 
 
+_MESSAGE_FIELDS = {
+    Lock.album: "media_group_id",
+    Lock.audio: "audio",
+    Lock.button: "reply_markup",
+    Lock.contact: "contact",
+    Lock.document: "document",
+    Lock.emojigame: "dice",
+    Lock.game: "game",
+    Lock.gif: "animation",
+    Lock.location: "location",
+    Lock.photo: "photo",
+    Lock.poll: "poll",
+    Lock.sticker: "sticker",
+    Lock.video: "video",
+    Lock.videonote: "video_note",
+    Lock.voice: "voice",
+}
+_CONTENT_LOCKS = tuple(lock for lock in Lock if Lock.album.value <= lock.value <= Lock.voice.value)
+_ENTITY_LOCKS = {
+    Lock.spoiler: {enums.MessageEntityType.SPOILER},
+    Lock.format: {
+        enums.MessageEntityType.BOLD,
+        enums.MessageEntityType.ITALIC,
+        enums.MessageEntityType.UNDERLINE,
+        enums.MessageEntityType.STRIKETHROUGH,
+        enums.MessageEntityType.BLOCKQUOTE,
+    },
+    Lock.code: {enums.MessageEntityType.CODE, enums.MessageEntityType.PRE},
+}
+
+
 @Client.on_message(
     filters.all & (filters.group | filters.channel) | filters.new_chat_members, group=4
 )
 async def locks_checker(client, message):
     chat_id = message.chat.id
-    LOCKS_LIST = await _get_locks_cached(chat_id)
-    if len(LOCKS_LIST) == 0:
+    enabled = set(await _get_locks_cached(chat_id))
+    if not enabled:
         return
 
-    if 2 in LOCKS_LIST:
-        if message.media_group_id:
-            return await lock_action(client, message, action=2)
-
-    if 3 in LOCKS_LIST:
-        if message.audio:
-            return await lock_action(client, message, action=3)
-
-    if 4 in LOCKS_LIST:
-        new_bots = [
-            member for member in (message.new_chat_members or []) if member and member.is_bot
-        ]
-        if new_bots:
-            if await is_user_admin(message, silent=True):
+    text = message.text or message.caption or ""
+    for lock in _CONTENT_LOCKS:
+        if lock.value not in enabled:
+            continue
+        field = _MESSAGE_FIELDS.get(lock)
+        if field is not None:
+            matches = getattr(message, field)
+        elif lock is Lock.bot:
+            if await _handle_joined_bots(client, message):
                 return
-            if not await check_bot(
-                message, privileges=["can_delete_messages", "can_restrict_members"]
-            ):
+            continue
+        elif lock is Lock.comment:
+            if await _delete_unjoined_comment(client, message):
                 return
-            if actor_user(message) is not None and await _get_lockwarns(chat_id):
-                reason = tr("locks_checker.bot_locked_chat")
-                await warn(client, message, reason, warn_user=message)
-            for new_bot in new_bots:
-                await client.ban_chat_member(chat_id, new_bot.id)
-                await client.unban_chat_member(chat_id, new_bot.id)
-            await message.delete()
-            return
+            continue
+        elif lock is Lock.command:
+            matches = any(
+                entity.type == enums.MessageEntityType.BOT_COMMAND and entity.offset == 0
+                for entity in message.entities or ()
+            )
+        elif lock is Lock.email:
+            matches = EMAIL_REGEX.search(text)
+        elif lock is Lock.forward:
+            matches = fwd_date(message) and await _not_allowlisted(chat_id, sender_entity(message))
+        elif lock is Lock.forwardchannel:
+            chat = fwd_chat(message)
+            matches = (
+                chat
+                and chat.type == enums.ChatType.CHANNEL
+                and await _not_allowlisted(chat_id, chat)
+            )
+        elif lock in (Lock.forwardbot, Lock.forwarduser):
+            user = fwd_user(message)
+            matches = user and bool(user.is_bot) == (lock is Lock.forwardbot)
+        elif lock is Lock.inline:
+            matches = message.via_bot and await _not_allowlisted(chat_id, message.via_bot)
+        elif lock is Lock.invitelink:
+            matches = any(is_telegram_invite_url(url) for url in extract_message_urls(message))
+        elif lock is Lock.phone:
+            matches = PHONE_REGEX.search(text)
+        elif lock is Lock.rtl:
+            matches = text and not text.isdigit() and RTL_CHAR_REGEX.search(text)
+        elif lock is Lock.text:
+            matches = text
+        elif lock is Lock.url:
+            matches = text and await _has_disallowed_url(chat_id, message)
+        else:
+            continue
+        if matches:
+            return await lock_action(client, message, action=lock.value)
 
-    if 5 in LOCKS_LIST:
-        if message.reply_markup:
-            return await lock_action(client, message, action=5)
+    if Lock.emojicustom.value in enabled:
+        packs = await extract_emojipack_tokens(client, message)
+        if packs and set(packs).difference(await _get_allowlist_cached(chat_id)):
+            return await lock_action(client, message, action=Lock.emojicustom.value)
 
-    if 6 in LOCKS_LIST:
-        if any(
-            entity.type == enums.MessageEntityType.BOT_COMMAND and entity.offset == 0
-            for entity in message.entities or []
-        ):
-            return await lock_action(client, message, action=6)
-
-    if 7 in LOCKS_LIST:
-        user = actor_user(message)
-        if user is not None and await is_linked_forward(client, message.reply_to_message):
-            member = await get_chat_member_cached(client, chat_id, user.id, fresh=True)
-            if not member_is_present(member):
-                if await check_bot(message, privileges="can_delete_messages", silent=True):
-                    await message.delete()
-                    return
-
-    if 8 in LOCKS_LIST:
-        if message.contact:
-            return await lock_action(client, message, action=8)
-
-    if 9 in LOCKS_LIST:
-        if message.document:
-            return await lock_action(client, message, action=9)
-
-    if 10 in LOCKS_LIST:
-        if EMAIL_REGEX.search(message.text or message.caption or ""):
-            return await lock_action(client, message, action=10)
-
-    if 11 in LOCKS_LIST:
-        if message.dice:
-            return await lock_action(client, message, action=11)
-
-    if 12 in LOCKS_LIST:
-        if fwd_date(message):
-            ALLOW_LIST = await _get_allowlist_cached(chat_id)
-            if not sender_is_allowlisted(sender_entity(message), ALLOW_LIST):
-                return await lock_action(client, message, action=12)
-
-    if 13 in LOCKS_LIST:
-        fwd_user_13 = fwd_user(message)
-        if fwd_user_13 and fwd_user_13.is_bot:
-            return await lock_action(client, message, action=13)
-
-    if 14 in LOCKS_LIST:
-        fwd_chat_14 = fwd_chat(message)
-        if fwd_chat_14 and fwd_chat_14.type == enums.ChatType.CHANNEL:
-            ALLOW_LIST = await _get_allowlist_cached(chat_id)
-            if not sender_is_allowlisted(fwd_chat_14, ALLOW_LIST):
-                return await lock_action(client, message, action=14)
-
-    if 15 in LOCKS_LIST:
-        fwd_user_15 = fwd_user(message)
-        if fwd_user_15 and not fwd_user_15.is_bot:
-            return await lock_action(client, message, action=15)
-
-    if 16 in LOCKS_LIST:
-        if message.game:
-            return await lock_action(client, message, action=16)
-
-    if 17 in LOCKS_LIST:
-        if message.animation:
-            return await lock_action(client, message, action=17)
-
-    if 18 in LOCKS_LIST:
-        if message.via_bot:
-            ALLOW_LIST = await _get_allowlist_cached(chat_id)
-            if not sender_is_allowlisted(message.via_bot, ALLOW_LIST):
-                return await lock_action(client, message, action=18)
-
-    if 19 in LOCKS_LIST:
-        if any(is_telegram_invite_url(url) for url in extract_message_urls(message)):
-            return await lock_action(client, message, action=19)
-
-    if 20 in LOCKS_LIST:
-        if message.location:
-            return await lock_action(client, message, action=20)
-
-    if 21 in LOCKS_LIST:
-        if message.text or message.caption:
-            text = message.text or message.caption
-            PHONE_NOs_LIST = PHONE_REGEX.findall(text)
-
-            if len(PHONE_NOs_LIST) != 0:
-                return await lock_action(client, message, action=21)
-
-    if 22 in LOCKS_LIST:
-        if message.photo:
-            return await lock_action(client, message, action=22)
-
-    if 23 in LOCKS_LIST:
-        if message.poll:
-            return await lock_action(client, message, action=23)
-
-    if 24 in LOCKS_LIST:
-        text = message.text or message.caption
-
-        if text:
-            if RTL_CHAR_REGEX.search(text) and not text.isdigit():
-                return await lock_action(client, message, action=24)
-
-    if 25 in LOCKS_LIST:
-        if message.sticker:
-            return await lock_action(client, message, action=25)
-
-    if 26 in LOCKS_LIST:
-        if message.text or message.caption:
-            return await lock_action(client, message, action=26)
-
-    if 27 in LOCKS_LIST:
-        text = message.text or message.caption
-
-        if text:
-            URL_LIST = extract_message_urls(message)
-            if len(URL_LIST) != 0:
-                ALLOW_LIST = await _get_allowlist_cached(chat_id)
-                if len(ALLOW_LIST) != 0:
-                    allowed_urls = {
-                        normalize_allowlist_url(item)
-                        for item in ALLOW_LIST
-                        if isinstance(item, str)
-                    }
-                    for url in URL_LIST:
-                        if normalize_allowlist_url(url) not in allowed_urls:
-                            return await lock_action(client, message, action=27)
-                else:
-                    return await lock_action(client, message, action=27)
-
-    if 28 in LOCKS_LIST:
-        if message.video:
-            return await lock_action(client, message, action=28)
-
-    if 29 in LOCKS_LIST:
-        if message.video_note:
-            return await lock_action(client, message, action=29)
-
-    if 30 in LOCKS_LIST:
-        if message.voice:
-            return await lock_action(client, message, action=30)
-
-    if lock_map.LocksMap.emojicustom.value in LOCKS_LIST:
-        emojipacks = await extract_emojipack_tokens(client, message)
-        if emojipacks:
-            ALLOW_LIST = set(await _get_allowlist_cached(chat_id))
-            if not ALLOW_LIST or any(pack not in ALLOW_LIST for pack in emojipacks):
-                return await lock_action(
-                    client, message, action=lock_map.LocksMap.emojicustom.value
-                )
-
-    if await enforce_guestbot_lock(message, LOCKS_LIST):
+    if await enforce_guestbot_lock(message, enabled):
         return
 
-    if (
-        lock_map.LocksMap.spoiler.value in LOCKS_LIST
-        or lock_map.LocksMap.format.value in LOCKS_LIST
-        or lock_map.LocksMap.code.value in LOCKS_LIST
+    entity_locks = [lock for lock in _ENTITY_LOCKS if lock.value in enabled]
+    if entity_locks:
+        types = {
+            entity.type for entity in (*(message.entities or ()), *(message.caption_entities or ()))
+        }
+        for lock in entity_locks:
+            if _ENTITY_LOCKS[lock] & types:
+                return await lock_action(client, message, action=lock.value)
+
+
+async def _not_allowlisted(chat_id, sender):
+    return not sender_is_allowlisted(sender, await _get_allowlist_cached(chat_id))
+
+
+async def _has_disallowed_url(chat_id, message):
+    urls = extract_message_urls(message)
+    if not urls:
+        return False
+    allowlist = await _get_allowlist_cached(chat_id)
+    if not allowlist:
+        return True
+    allowed = {normalize_allowlist_url(item) for item in allowlist if isinstance(item, str)}
+    return any(normalize_allowlist_url(url) not in allowed for url in urls)
+
+
+async def _handle_joined_bots(client, message):
+    chat_id = message.chat.id
+    new_bots = [
+        member
+        for member in (message.new_chat_members or [])
+        if member and member.is_bot and member.id != bot_id(client)
+    ]
+    if not new_bots:
+        return False
+    if await _lock_exempt(message) or not await check_bot(
+        message, privileges=["can_delete_messages", "can_restrict_members"]
     ):
-        entities = []
-        if message.entities:
-            entities.extend(message.entities)
-        if message.caption_entities:
-            entities.extend(message.caption_entities)
-
-        if entities:
-            has_spoiler = False
-            has_format = False
-            has_code = False
-
-            for ent in entities:
-                if ent.type == enums.MessageEntityType.SPOILER:
-                    has_spoiler = True
-                elif ent.type in {
-                    enums.MessageEntityType.BOLD,
-                    enums.MessageEntityType.ITALIC,
-                    enums.MessageEntityType.UNDERLINE,
-                    enums.MessageEntityType.STRIKETHROUGH,
-                    enums.MessageEntityType.BLOCKQUOTE,
-                }:
-                    has_format = True
-                elif ent.type in {enums.MessageEntityType.CODE, enums.MessageEntityType.PRE}:
-                    has_code = True
-
-            if has_spoiler and lock_map.LocksMap.spoiler.value in LOCKS_LIST:
-                return await lock_action(client, message, action=lock_map.LocksMap.spoiler.value)
-            elif has_format and lock_map.LocksMap.format.value in LOCKS_LIST:
-                return await lock_action(client, message, action=lock_map.LocksMap.format.value)
-            elif has_code and lock_map.LocksMap.code.value in LOCKS_LIST:
-                return await lock_action(client, message, action=lock_map.LocksMap.code.value)
+        return True
+    if actor_user(message) is not None and await _get_lockwarns(chat_id):
+        await warn(client, message, tr("locks_checker.bot_locked_chat"), warn_user=message)
+    for new_bot in new_bots:
+        if await can_restrict_member(message, new_bot.id):
+            await kick_member(client, chat_id, new_bot.id, chat_type=message.chat.type)
+    await message.delete()
+    return True
 
 
-async def lock_action(client, message, action: int = None, delete: bool = True):
-    lock_name = lock_map.LocksMap(action).name
-    if await is_user_admin(message, silent=True):
+async def _delete_unjoined_comment(client, message):
+    user = actor_user(message)
+    if user is None or not await is_linked_forward(client, message.reply_to_message):
+        return False
+    member = await get_chat_member_cached(client, message.chat.id, user.id, fresh=True)
+    if member_is_present(member) or not await check_bot(
+        message, privileges="can_delete_messages", silent=True
+    ):
+        return False
+    await message.delete()
+    return True
+
+
+async def lock_action(client, message, action: int):
+    lock_name = Lock(action).name
+    if await _lock_exempt(message):
         return
-    uid = actor_id(message)
-    if await is_approved(message.chat.id, uid):
-        return
-    if not await check_bot(message, privileges="can_delete_messages", silent=True):
+    bot_member = await get_chat_member_cached(
+        client, message.chat.id, bot_id(client), fresh=True, strict=True
+    )
+    if not member_has_permission(bot_member, "can_delete_messages"):
         return
     if (
         actor_user(message) is not None
+        and member_has_permission(bot_member, "can_restrict_members")
         and await _get_lockwarns(message.chat.id)
-        and await check_bot(message, privileges="can_restrict_members", silent=True)
     ):
         reason = tr("locks_checker.locked_chat", lock_name=lock_name)
         await warn(client, message, reason, warn_user=message)
-    if delete:
-        await message.delete()
+    await message.delete()
+
+
+async def _lock_exempt(message):
+    if is_anonymous_admin(message) or await is_approved(message.chat.id, actor_id(message)):
+        return True
+    user = actor_user(message)
+    return user is not None and not await can_restrict_member(message, user.id)

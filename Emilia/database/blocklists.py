@@ -1,5 +1,7 @@
 # blocklists (used to automatically block/filter spam words/phrases)
 
+from enum import IntEnum
+
 from pymongo import ReturnDocument
 
 from Emilia.application import db
@@ -8,6 +10,16 @@ from Emilia.utils.cache import blocklist_cache
 
 blocklists = db.blocklists
 MAX_BLOCKLIST_ENTRIES = 69
+
+
+class BlocklistModeMap(IntEnum):
+    nothing = 1
+    ban = 2
+    mute = 3
+    kick = 4
+    warn = 5
+    tban = 6
+    tmute = 7
 
 
 async def add_blocklist_db(chat_id, blocklist_text, blocklist_reason) -> bool:
@@ -143,3 +155,8 @@ async def setblocklistreason_db(chat_id, reason):
             },
         },
     )
+
+
+async def get_default_blocklist_reason(chat_id):
+    doc = await blocklists.find_one({"chat_id": chat_id}, {"_id": 0, "blocklist_default_reason": 1})
+    return (doc or {}).get("blocklist_default_reason")

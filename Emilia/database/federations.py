@@ -1,6 +1,7 @@
 # federation module (it connects group chats with one another, so people can manage their multiple groups/commmunities with one federation)
 
 from contextlib import AsyncExitStack
+from datetime import datetime
 
 from pymongo.errors import DuplicateKeyError
 
@@ -118,9 +119,10 @@ async def user_join_fed(fed_id, user_id: int, *, owner_id: int):
 
 
 async def chat_leave_fed(fed_id, chat_id):
-    await feds.update_one(
-        {"fed_id": fed_id, "deleting": {"$ne": True}}, {"$pull": {"chats": chat_id}}
-    )
+    async with mutation_claim(db.federation_mutations, fed_id):
+        await feds.update_one(
+            {"fed_id": fed_id, "deleting": {"$ne": True}}, {"$pull": {"chats": chat_id}}
+        )
 
 
 async def get_fed_reason(fed_id):
@@ -152,7 +154,29 @@ async def fban_user(fed_id, user_id: str, firstname, lastname, reason, time: str
 
 async def unfban_user(fed_id, user_id):
     uid = str(int(user_id))
-    await fbans.update_one({"fed_id": fed_id}, {"$unset": {f"fbans.{uid}": ""}})
+    async with mutation_claim(db.federation_mutations, fed_id):
+        await fbans.update_one({"fed_id": fed_id}, {"$unset": {f"fbans.{uid}": ""}})
+
+
+async def propagate_subscription_ban(fed_id, data):
+    root = data["federation"]
+    async with AsyncExitStack() as locks:
+        for identity in sorted({root, fed_id}):
+            await locks.enter_async_context(mutation_claim(db.federation_mutations, identity))
+        if root not in await get_my_subs(fed_id):
+            return False
+        if not await feds.find_one({"fed_id": fed_id, "deleting": {"$ne": True}}, {"_id": 1}):
+            return False
+        banned, _, timestamp = await get_fban_user(root, data["user_id"])
+        if not banned or timestamp != data["ban_at"]:
+            return False
+        exists, _, previous = await get_fban_user(fed_id, data["user_id"])
+        if exists and isinstance(previous, datetime) and previous >= timestamp:
+            return previous == timestamp
+        uid = str(data["user_id"])
+        entry = [data["first_name"], data["last_name"], data["reason"], timestamp]
+        await atomic_upsert(fbans, {"fed_id": fed_id}, {"$set": {f"fbans.{uid}": entry}})
+        return True
 
 
 async def get_user_owner_fed_full(owner_id):
@@ -277,7 +301,8 @@ async def sub_fed(fed_id: str, my_fed: str):
 
 
 async def unsub_fed(fed_id: str, my_fed: str):
-    await fsubs.update_one({"fed_id": my_fed}, {"$pull": {"my_subs": fed_id}})
+    async with mutation_claim(db.federation_mutations, my_fed):
+        await fsubs.update_one({"fed_id": my_fed}, {"$pull": {"my_subs": fed_id}})
 
 
 async def get_my_subs(fed_id):

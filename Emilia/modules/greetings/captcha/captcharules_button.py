@@ -51,11 +51,10 @@ async def ruleCaptchaButton(client, message, chat_id, message_id, *, challenge=N
                     private_chat_id,
                     document,
                     caption=caption,
-                    reply_markup=keyboard,
                 )
         else:
-            sent = await client.send_message(private_chat_id, rules, reply_markup=keyboard)
-        if await captcha.bind_prompt(challenge, sent, stage="rules"):
+            sent = await client.send_message(private_chat_id, rules)
+        if await captcha.publish_prompt(challenge, sent, keyboard, stage="rules"):
             return sent
         await sent.delete()
     except BaseException:

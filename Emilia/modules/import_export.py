@@ -1,7 +1,7 @@
 import asyncio
 import io
+from json import JSONDecodeError
 
-import orjson
 from bson import ObjectId
 from pyrogram.enums import ButtonStyle, ChatType, MessageEntityType
 
@@ -17,6 +17,7 @@ from Emilia.utils.chat_status import is_chat_owner
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.confirmation import authorize_chat_confirmation, send_confirmation
 from Emilia.utils.decorators import anonadmin_checker
+from Emilia.utils.json_codec import decode_json, encode_json
 from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.message_content import formatted_text, text_value, utf16_length
 from Emilia.utils.saved_message import SavedMessageType
@@ -305,7 +306,7 @@ async def export_settings(client, message):
         await message.reply_text(tr("import_export.no_settings_found"))
         return
 
-    settings_json = orjson.dumps(exported_data, option=orjson.OPT_INDENT_2, default=default)
+    settings_json = encode_json(exported_data, indent=2, default=default).encode()
     with io.BytesIO(settings_json) as buf:
         buf.name = f"chat_settings_{chat_id}.json"
         await message.reply_document(
@@ -354,8 +355,8 @@ async def import_settings(client, message):
             await message.reply_text(tr("import_export.import_failed_the_file_may_be_malformed"))
             return
         try:
-            settings = orjson.loads(file_obj.getvalue())
-        except orjson.JSONDecodeError:
+            settings = decode_json(file_obj.getvalue())
+        except JSONDecodeError:
             await message.reply_text(tr("import_export.that_file_isn_t_valid_json"))
             return
 

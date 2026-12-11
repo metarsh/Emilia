@@ -1,7 +1,8 @@
 import html
 import re
+from contextlib import suppress
 
-from pyrogram.errors import MessageNotModified
+from pyrogram.errors import MessageNotModified, RPCError
 from pyrogram.types import InlineKeyboardMarkup, InputRichMessage, ReplyParameters
 
 from Emilia.config import Config
@@ -97,14 +98,14 @@ def _guide_body(page):
     return "\n\n".join(section for section in sections if section)
 
 
-def _navigation_markup(keyboard, page):
+def _navigation_markup(keyboard):
     """Move supported help buttons into the message, retaining their callback routes."""
     if not isinstance(keyboard, InlineKeyboardMarkup):
         return ""
     rows = []
-    for row_number, row in enumerate(keyboard.inline_keyboard):
+    for row in keyboard.inline_keyboard:
         buttons = []
-        for column, button in enumerate(row):
+        for button in row:
             if any(
                 getattr(button, field, None) is not None
                 for field in (
@@ -134,19 +135,6 @@ def _navigation_markup(keyboard, page):
             else:
                 return ""
             style = getattr(button.style, "value", "default")
-            if data and (
-                data.startswith(("help:list:", "help:start", "hlplist_"))
-                or (
-                    data.startswith("help:page:")
-                    and row_number == len(keyboard.inline_keyboard) - 1
-                    and len(row) == 1
-                )
-            ):
-                style = "default"
-            elif (page.children and row_number == 0 and column == 0) or (
-                data and data.startswith("help:page:bot:")
-            ):
-                style = "primary"
             appearance = (
                 f' style="{style}"' if style in {"primary", "success", "danger", "link"} else ""
             )
@@ -158,7 +146,7 @@ def _navigation_markup(keyboard, page):
             rows.append("<tg-button-row>" + "\n".join(buttons) + "</tg-button-row>")
     if not rows:
         return ""
-    return "\n\n<hr/>\n\n" + "\n\n".join(rows)
+    return "\n\n" + "\n\n".join(rows)
 
 
 def _escape_markdown(value: str) -> str:
@@ -174,7 +162,7 @@ def help_markdown(client, page) -> str:
 
 
 async def show_help_page(client, message, page, keyboard, *, edit: bool = False):
-    navigation = _navigation_markup(keyboard, page)
+    navigation = _navigation_markup(keyboard)
     rich = InputRichMessage(markdown=help_markdown(client, page) + navigation)
     reply_markup = None if navigation else keyboard
     try:
@@ -182,12 +170,17 @@ async def show_help_page(client, message, page, keyboard, *, edit: bool = False)
             return await client.edit_message_text(
                 message.chat.id, message.id, rich_message=rich, reply_markup=reply_markup
             )
-        return await client.send_rich_message(
+        sent = await client.send_rich_message(
             message.chat.id,
             rich_message=rich,
             reply_markup=reply_markup,
             reply_parameters=ReplyParameters(message_id=message.id),
             message_thread_id=getattr(message, "message_thread_id", None),
         )
+        if edit and sent:
+            # A custom start photo cannot become a rich text message in place.
+            with suppress(RPCError, OSError):
+                await message.edit_reply_markup()
+        return sent
     except MessageNotModified:
         return None

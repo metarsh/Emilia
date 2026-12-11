@@ -10,12 +10,23 @@ locks = db.locks
 
 
 async def lock_db(chat_id, lock_item):
+    await update_locks(chat_id, [lock_item], enabled=True)
+
+
+async def update_locks(chat_id, lock_items, *, enabled, clear_snapshot=False):
+    if not enabled:
+        update = {"$pull": {"locked": {"$in": lock_items}}}
+        if clear_snapshot:
+            update["$unset"] = {"send_permissions_before_lock": ""}
+        await locks.update_one({"chat_id": chat_id}, update)
+        await get_locks.invalidate(chat_id)
+        return
     await atomic_upsert(
         locks,
         {"chat_id": chat_id},
         {
             "$setOnInsert": {"chat_id": chat_id, "lockwarns": True, "allow_list": []},
-            "$addToSet": {"locked": lock_item},
+            "$addToSet": {"locked": {"$each": lock_items}},
         },
     )
     await get_locks.invalidate(chat_id)
@@ -28,8 +39,24 @@ async def get_locks(chat_id) -> list:
 
 
 async def unlock_db(chat_id, locked_item):
-    await locks.update_one({"chat_id": chat_id}, {"$pull": {"locked": locked_item}})
-    await get_locks.invalidate(chat_id)
+    await update_locks(chat_id, [locked_item], enabled=False)
+
+
+async def get_group_lock_state(chat_id):
+    return (
+        await locks.find_one(
+            {"chat_id": chat_id}, {"_id": 0, "locked": 1, "send_permissions_before_lock": 1}
+        )
+        or {}
+    )
+
+
+async def save_group_lock_snapshot(chat_id, permissions):
+    await atomic_upsert(
+        locks,
+        {"chat_id": chat_id},
+        {"$set": {"send_permissions_before_lock": permissions}},
+    )
 
 
 @cached_db_call(locks_cache, ttl=300)

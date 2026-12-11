@@ -141,7 +141,6 @@ class Config:
             "API_ID",
             "API_HASH",
             "OWNER_ID",
-            "SESSION_STRING",
             "BACKUP_CHANNEL_ID",
         )
         missing = [name for name in required if not getattr(cls, name)]

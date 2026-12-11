@@ -1,13 +1,25 @@
-# whether your chat should automatically pin messages by linked channel or not
+from pymongo import ReturnDocument
 
 from Emilia.application import db
-from Emilia.database.common import atomic_upsert
+from Emilia.database.common import atomic_find_one_and_update, atomic_upsert
 
 pin = db.pin
 
 
-async def cleanlinked_db(chat_id: int, cleanlinked: bool) -> None:
-    await atomic_upsert(pin, {"chat_id": chat_id}, {"$set": {"cleanlinked": bool(cleanlinked)}})
+async def cleanlinked_db(chat_id: int, cleanlinked: bool) -> bool:
+    """Set deletion policy and return whether it displaced an active unpin policy."""
+    selector = {"chat_id": chat_id}
+    if not cleanlinked:
+        await atomic_upsert(pin, selector, {"$set": {"cleanlinked": False}})
+        return False
+    previous = await atomic_find_one_and_update(
+        pin,
+        selector,
+        {"$set": {"cleanlinked": True, "antichannelpin": False}},
+        return_document=ReturnDocument.BEFORE,
+        projection={"antichannelpin": 1},
+    )
+    return bool((previous or {}).get("antichannelpin"))
 
 
 async def get_cleanlinked(chat_id: int) -> bool:
@@ -15,10 +27,20 @@ async def get_cleanlinked(chat_id: int) -> bool:
     return bool(doc.get("cleanlinked")) if doc else False
 
 
-async def antichannelpin_db(chat_id: int, antichannelpin: bool) -> None:
-    await atomic_upsert(
-        pin, {"chat_id": chat_id}, {"$set": {"antichannelpin": bool(antichannelpin)}}
+async def antichannelpin_db(chat_id: int, antichannelpin: bool) -> bool:
+    """Reject enabling when the chat atomically observes that deletion is active."""
+    selector = {"chat_id": chat_id}
+    if not antichannelpin:
+        await atomic_upsert(pin, selector, {"$set": {"antichannelpin": False}})
+        return True
+    previous = await atomic_find_one_and_update(
+        pin,
+        selector,
+        [{"$set": {"antichannelpin": {"$cond": ["$cleanlinked", "$antichannelpin", True]}}}],
+        return_document=ReturnDocument.BEFORE,
+        projection={"cleanlinked": 1},
     )
+    return not bool((previous or {}).get("cleanlinked"))
 
 
 async def get_antichannelpin(chat_id: int) -> bool:

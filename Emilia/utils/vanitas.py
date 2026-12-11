@@ -1,11 +1,11 @@
 import logging
 
 import aiohttp
-import orjson
 
 from Emilia.config import Config
 from Emilia.utils.cache import SimpleCache
 from Emilia.utils.http import read_bounded
+from Emilia.utils.json_codec import decode_json
 from Emilia.utils.net_guard import fetch_safe
 
 LOGGER = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ async def get_user_info(user_id: int):
         )
         try:
             response.raise_for_status()
-            data = orjson.loads(await read_bounded(response, 65536))
+            data = decode_json(await read_bounded(response, 65536))
         finally:
             response.release()
         if not isinstance(data, dict) or not isinstance(data.get("blacklisted"), bool):

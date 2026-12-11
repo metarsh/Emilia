@@ -1,4 +1,4 @@
-from pyrogram.enums import ChatMemberStatus
+from pyrogram.enums import ChatMemberStatus, ChatType
 from pyrogram.errors import RPCError
 from pyrogram.types import InlineKeyboardMarkup
 
@@ -7,9 +7,9 @@ from Emilia.database.welcome import (
     AppendVerifiedUsers,
     DeleteUsercaptchaData,
 )
-from Emilia.services.captcha import is_current
+from Emilia.services.captcha import is_current, member_restriction_claim
 from Emilia.utils.client_context import bot_id
-from Emilia.utils.restrictions import restrict_member
+from Emilia.utils.restrictions import kick_member, restrict_member
 
 
 async def remove_captcha_button(client, chat_id, message_id, token):
@@ -72,20 +72,10 @@ async def passedAction(
             restricted_by = getattr(member, "restricted_by", None)
             if restricted_by and restricted_by.id != bot_id(client):
                 raise ValueError("An administrator changed this member's restrictions")
-            chat = await client.get_chat(chat_id)
-            permissions = chat.permissions
-            if permissions is None:
-                raise ValueError("The group's default permissions are unavailable")
         if challenge and not await is_current(challenge):
             raise ValueError("This CAPTCHA is no longer active")
         if member.status == ChatMemberStatus.RESTRICTED:
-            await restrict_member(
-                chat_id,
-                user_id,
-                can_send_messages=True,
-                client=client,
-                permissions=permissions,
-            )
+            await restrict_member(chat_id, user_id, can_send_messages=True, client=client)
     await AppendVerifiedUsers(chat_id, user_id)
     await DeleteUsercaptchaData(chat_id, user_id)
     if challenge:
@@ -100,15 +90,15 @@ async def failedAction(
             return
         await client.decline_chat_join_request(chat_id, user_id)
         return
-    member = await client.get_chat_member(chat_id, user_id)
-    restricted_by = getattr(member, "restricted_by", None)
-    if member.status != ChatMemberStatus.RESTRICTED or (
-        restricted_by and restricted_by.id != bot_id(client)
-    ):
-        return
-    if challenge and not await is_current(challenge):
-        return
-    await client.ban_chat_member(chat_id, user_id)
-    await client.unban_chat_member(chat_id, user_id)
+    async with member_restriction_claim(chat_id, user_id):
+        member = await client.get_chat_member(chat_id, user_id)
+        restricted_by = getattr(member, "restricted_by", None)
+        if member.status != ChatMemberStatus.RESTRICTED or (
+            restricted_by and restricted_by.id != bot_id(client)
+        ):
+            return
+        if challenge and not await is_current(challenge):
+            return
+        await kick_member(client, chat_id, user_id, chat_type=ChatType.SUPERGROUP)
     if challenge:
         await remove_captcha_button(client, chat_id, message_id, challenge["token"])
