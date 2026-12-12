@@ -1,6 +1,6 @@
 +++
 title = "Group"
-button = "Group tools"
+button = "Misc"
 +++
 
 # Group tools

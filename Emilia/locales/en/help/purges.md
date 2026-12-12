@@ -1,6 +1,6 @@
 +++
 title = "Purges"
-button = "Delete messages"
+button = "Purges"
 +++
 
 # Purges

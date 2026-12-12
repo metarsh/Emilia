@@ -1,6 +1,6 @@
 +++
 title = "Requests"
-button = "Title requests"
+button = "Requests"
 +++
 
 # Requests

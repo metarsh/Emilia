@@ -2162,7 +2162,7 @@
   "zip.unzip_reply_to_zip_file": "/unzip [reply to zip file]",
   "zip.zip_reply_to_file": "/zip [reply to file]",
   "zip.zips_a_replied_file_and_sends_it": "Zips a replied file and sends it as a document.",
-  "ui.home.intro": "I keep spam out and songs queued.\nMake a playlist. Find a good anime.",
+  "ui.home.intro": "I keep spam out and songs in VC.\nMake a playlist. Find a good anime.",
   "ui.home.intro_clone": "I keep the chat tidy.\nFind an anime worth staying up for.",
   "ui.home.explore": "Explore commands",
   "ui.home.anime": "Anime",

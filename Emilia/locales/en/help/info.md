@@ -1,6 +1,6 @@
 +++
 title = "Info"
-button = "User info"
+button = "Info"
 children = ["stickers"]
 +++
 
