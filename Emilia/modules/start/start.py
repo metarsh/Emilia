@@ -1,8 +1,8 @@
-import html
+import re
 from contextlib import suppress
 
 from pyrogram import filters
-from pyrogram.enums import ButtonStyle, ChatType, ParseMode
+from pyrogram.enums import ButtonStyle, ChatType
 from pyrogram.errors import MessageDeleteForbidden, RPCError
 from pyrogram.types import (
     InlineKeyboardButton,
@@ -23,6 +23,7 @@ from Emilia.modules.greetings.captcha.button_captcha import (
 from Emilia.modules.greetings.captcha.text_captcha import textCaptchaRedirect
 from Emilia.modules.greetings.group_onboarding import (
     onboarding_redirect,
+    settings_redirect,
     starter_redirect,
 )
 from Emilia.modules.music.playlist.deeplink import (
@@ -32,6 +33,8 @@ from Emilia.modules.music.playlist.deeplink import (
 from Emilia.modules.notes.private_notes import note_redirect
 from Emilia.modules.requests import request_redirect
 from Emilia.modules.rules.rules import rulesRedirect
+from Emilia.ui.message import public_web_url
+from Emilia.ui.onboarding import group_home, home
 from Emilia.utils.anime import AUTH_USERS, get_btns
 from Emilia.utils.anime_data import anime_error, get_additional_info, get_anime, get_recommendations
 from Emilia.utils.client_context import bot_name, bot_username
@@ -48,45 +51,18 @@ def _hanabi_button():
 
 
 async def build_start_message(client):
-    current_bot_id = int(client.bot_token.split(":")[0])
-
-    custom_start_pic = None
-    pic_data = await db.startpic.find_one({"bot_id": current_bot_id})
-    if pic_data:
-        custom_start_pic = pic_data.get("file_id") or pic_data.get("url")
-    photo = custom_start_pic
-    start_pic_url = (
-        custom_start_pic
-        if custom_start_pic and custom_start_pic.startswith(("http://", "https://"))
-        else Config.START_PIC
-    )
-
+    current_bot_id = int(client.bot_token.split(":", 1)[0])
+    picture = await db.startpic.find_one({"bot_id": current_bot_id}, {"url": 1, "file_id": 1}) or {}
     username = bot_username(client)
-    buttons = [
-        [
-            InlineKeyboardButton(
-                tr("start.add_to_group"),
-                url=f"https://t.me/{username}?startgroup",
-                style=ButtonStyle.PRIMARY,
-            )
-        ]
-    ]
-    shortcuts = [InlineKeyboardButton(tr("buttons.help"), callback_data="help:home")]
-    if not getattr(client, "is_clone", False):
-        shortcuts.append(
-            InlineKeyboardButton(
-                tr("start.playlists"), url=f"https://t.me/{username}?start=playlists"
-            )
-        )
-    buttons.extend(
-        [shortcuts, [InlineKeyboardButton(tr("help.about"), callback_data="help:about")]]
+    custom_url = picture.get("url")
+    screen = home(
+        bot_name(client),
+        username,
+        portrait_url=custom_url if public_web_url(custom_url) else Config.START_PIC,
+        settings_url=f"https://t.me/{username}?start=settings",
+        has_playlists=not getattr(client, "is_clone", False),
     )
-    welcome = tr(
-        "start.welcome",
-        name=html.escape(bot_name(client)),
-        url=html.escape(start_pic_url or f"https://t.me/{username}", quote=True),
-    )
-    return welcome, InlineKeyboardMarkup(buttons), photo
+    return screen, picture.get("file_id")
 
 
 def about_keyboard():
@@ -142,48 +118,31 @@ async def starttt(client, message):
                     bot_id=current_bot_id,
                 )
 
-            text, markup, photo = await build_start_message(client)
-
+            screen, photo = await build_start_message(client)
             if photo:
                 try:
                     await message.reply_photo(
-                        photo, caption=text, reply_markup=markup, parse_mode=ParseMode.HTML
+                        photo,
+                        caption=screen.text,
+                        reply_markup=screen.reply_markup,
+                        parse_mode=screen.parse_mode,
                     )
+                    return
                 except (RPCError, OSError):
-                    await message.reply_text(
-                        text,
-                        reply_markup=markup,
-                        parse_mode=ParseMode.HTML,
-                        link_preview_options=LinkPreviewOptions(is_disabled=True),
-                    )
-            else:
-                await message.reply_text(
-                    text,
-                    reply_markup=markup,
-                    parse_mode=ParseMode.HTML,
-                    link_preview_options=LinkPreviewOptions(is_disabled=False),
-                )
-
+                    pass
+            await screen.reply(message)
         else:
             from Emilia.database.users import add_chat
 
             if getattr(client, "is_clone", False):
-                current_bot_id = int(client.bot_token.split(":")[0])
+                current_bot_id = int(client.bot_token.split(":", 1)[0])
                 await add_chat(message.chat.id, message.chat.title, bot_id=current_bot_id)
 
-            await message.reply(
-                tr("start.hey_there_ping_me_in_my_pm"),
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [
-                            InlineKeyboardButton(
-                                tr("help.open_private"),
-                                url=f"https://t.me/{bot_username(client)}?start=help_",
-                            )
-                        ]
-                    ]
-                ),
-            )
+            if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+                await group_home(bot_name(client), bot_username(client), message.chat.id).reply(
+                    message
+                )
+        return
 
     if len(message.text.split()) > 1:
         user = message.from_user.id
@@ -203,8 +162,17 @@ async def starttt(client, message):
         elif start_query_is(message, name="connect"):
             await connectRedirect(client, message)
 
-        elif start_query_is(message, name="onboard"):
-            await onboarding_redirect(client, message, int(deep_cmd_list[1]))
+        elif deep_cmd_list[0] in {"onboard", "settings"}:
+            if message.chat.type != ChatType.PRIVATE:
+                return
+            _, _, chat_ref = message.text.split(maxsplit=1)[1].partition("_")
+            chat_id = int(chat_ref) if re.fullmatch(r"-[0-9]{1,16}", chat_ref) else None
+            if chat_ref and chat_id is None:
+                return await message.reply_text(tr("ui.settings.invalid_group"))
+            if deep_cmd_list[0] == "onboard":
+                await onboarding_redirect(client, message, chat_id)
+            else:
+                await settings_redirect(client, message, chat_id)
 
         elif start_query_is(message, name="starter"):
             await starter_redirect(client, message, int(deep_cmd_list[1]))

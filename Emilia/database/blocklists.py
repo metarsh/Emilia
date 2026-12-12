@@ -69,6 +69,22 @@ async def unblocklistall_db(chat_id):
     await blocklist_cache.delete(f"bl:{chat_id}")
 
 
+async def blocklist_snapshot(chat_id):
+    document = await blocklists.find_one({"chat_id": chat_id}, {"blocklist_text": 1})
+    return (document or {}).get("blocklist_text", [])
+
+
+async def clear_reviewed_blocklist(chat_id, entries) -> bool:
+    result = await blocklists.update_one(
+        {"chat_id": chat_id, "blocklist_text": {"$eq": entries}},
+        {"$set": {"blocklist_text": []}},
+    )
+    if result.modified_count:
+        await blocklist_cache.delete(f"bl:{chat_id}")
+        return True
+    return False
+
+
 async def get_blocklist(chat_id) -> list:
     key = f"bl:{chat_id}"
 
