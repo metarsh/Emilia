@@ -3,7 +3,7 @@ from pyrogram.enums import ChatType
 from Emilia.custom_filter import callbackquery, command
 from Emilia.locales import tr
 from Emilia.locales.help import HelpPage
-from Emilia.ui.help import directory, find_guide, guide_detail, help_handoff
+from Emilia.ui.help import directory, find_guide, guide_detail, guide_path, help_handoff
 from Emilia.ui.message import Screen
 from Emilia.utils.client_context import bot_name, bot_username
 from Emilia.utils.menu_guard import CallbackAccess
@@ -38,7 +38,7 @@ async def help_redirect(client, message):
 
 
 @callbackquery(
-    r"help:(?:start|home|about|index:[0-9]{1,3}|guide:[0-9]{1,3}:[a-z][a-z0-9-]{0,24})$",
+    r"help:(?:start|home|about|playlists|index:[0-9]{1,3}|guide:[0-9]{1,3}:[a-z0-9.-]{1,48})$",
     access=CallbackAccess(public=True),
 )
 async def help_button(client, query):
@@ -55,14 +55,26 @@ async def help_button(client, query):
         page = HelpPage("about", tr("help.about"), tr("help.about_body"))
         detail = guide_detail(page, bot_name=bot_name(client))
         screen = Screen(detail.text, about_keyboard(), parse_mode=detail.parse_mode)
+    elif action == "playlists":
+        if getattr(client, "is_clone", False):
+            return await query.answer()
+        from Emilia.modules.music.playlist.deeplink import playlist_root_screen
+        from Emilia.utils.menu_guard import remember_menu
+
+        screen = await playlist_root_screen(query.from_user.id)
+        await query.answer()
+        result = await screen.edit(query.message)
+        await remember_menu(result, query.from_user.id, client=client)
+        return
     elif action == "home":
         screen = directory()
     elif action == "index":
         screen = directory(int(parts[0]))
     else:
-        guide = find_guide(parts[1])
+        path = tuple(parts[1].split("."))
+        guide = guide_path(path)
         screen = (
-            guide_detail(guide, bot_name=bot_name(client), origin=int(parts[0]))
+            guide_detail(guide, bot_name=bot_name(client), origin=int(parts[0]), trail=path[:-1])
             if guide
             else directory(int(parts[0]), missing=True)
         )

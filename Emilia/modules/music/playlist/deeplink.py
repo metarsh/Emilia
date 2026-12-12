@@ -39,21 +39,20 @@ async def playlist_redirect(client, message):
     await send_menu(message, text, markup)
 
 
-async def playlist_menu_redirect(client, message):
-    """
-    Handle `t.me/<bot>?start=playlists` from the Now Playing "Playlists" button.
-    """
+async def playlist_root_screen(user_id):
+    from pyrogram.enums import ParseMode
+
     from Emilia.database import playlists as db
     from Emilia.modules.music.playlist import ui
-    from Emilia.modules.music.playlist.commands import send_menu
+    from Emilia.ui.message import Screen
 
-    user_id = message.from_user.id
-    count = await db.count_user_playlists(user_id)
-    first_time = count == 0
+    text, markup = ui.render_root(user_id, first_time=await db.count_user_playlists(user_id) == 0)
+    return Screen(text, markup, parse_mode=ParseMode.DEFAULT)
 
-    text, markup = ui.render_root(
-        user_id,
-        in_group=False,  # Deep-link always lands in PM
-        first_time=first_time,
-    )
-    await send_menu(message, text, markup)
+
+async def playlist_menu_redirect(client, message):
+    """Open Playlists from a Now Playing link."""
+    from Emilia.utils.menu_guard import remember_menu
+
+    sent = await (await playlist_root_screen(message.from_user.id)).reply(message)
+    await remember_menu(sent, message.from_user.id, client=client)

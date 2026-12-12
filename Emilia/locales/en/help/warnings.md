@@ -18,7 +18,9 @@ Replace `<...>` with required input; `[...]` is optional. Do not type those brac
 
 **Admin commands:**
 
-- `/warn [user] [reason]`: Warn a member. Use `/dwarn` by reply to also delete their message. `/swarn` removes your command and sends no confirmation.
+- `/warn [user] [reason]`: Warn a member.
+- `/dwarn [reason]`: Reply to warn the sender and delete their message.
+- `/swarn [user] [reason]`: Warn a member and remove your command without sending a confirmation.
 - `/resetwarn [user]`: Clear a member's warnings. Reply to them or specify the user. Aliases: `/rmwarns`, `/resetwarns`.
 - `/warnlimit <number>`: Set the limit from 1 to 50. You need permission to change group info. Alias: `/setwarnlimit`.
 - `/warnmode <action> [duration]`: Choose `ban`, `kick`, `mute`, `tban`, or `tmute`. Timed actions need a duration, such as `2h` for 2 hours. Alias: `/setwarnmode`.

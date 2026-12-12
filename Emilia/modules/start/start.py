@@ -59,7 +59,6 @@ async def build_start_message(client):
         bot_name(client),
         username,
         portrait_url=custom_url if public_web_url(custom_url) else Config.START_PIC,
-        settings_url=f"https://t.me/{username}?start=settings",
         has_playlists=not getattr(client, "is_clone", False),
     )
     return screen, picture.get("file_id")

@@ -1,5 +1,5 @@
 from pyrogram.enums import ButtonStyle
-from pyrogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .message import public_web_url
 
@@ -18,12 +18,6 @@ def link(label: str, url: str, *, style: ButtonStyle = ButtonStyle.DEFAULT) -> I
     if not public_web_url(url):
         raise ValueError("Expected a public HTTP or HTTPS URL")
     return InlineKeyboardButton(label, url=url, style=style)
-
-
-def copy_text(label: str, value: str) -> InlineKeyboardButton:
-    if not 1 <= len(value) <= 256:
-        raise ValueError("Copy text must be 1-256 characters")
-    return InlineKeyboardButton(label, copy_text=CopyTextButton(text=value))
 
 
 def keyboard(*rows: tuple[InlineKeyboardButton, ...], columns: int = 2) -> InlineKeyboardMarkup:

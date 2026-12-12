@@ -30,6 +30,11 @@ def linked_text(label: str, url: str) -> str:
     return f'<a href="{escape(url, quote=True)}">{escape(label)}</a>'
 
 
+def card_text(title: str, *body: str, title_url: str | None = None) -> str:
+    heading = linked_text(title, title_url) if title_url else escape(title)
+    return "\n\n".join((f"<b>{heading}</b>", *(part for part in body if part)))
+
+
 def expandable(*lines: str) -> str:
     return "<blockquote expandable>" + "\n".join(escape(line) for line in lines) + "</blockquote>"
 

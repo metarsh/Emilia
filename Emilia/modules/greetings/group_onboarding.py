@@ -1,3 +1,6 @@
+import asyncio
+from html import escape
+
 from pymongo.errors import PyMongoError
 from pyrogram import Client, filters
 from pyrogram.enums import ButtonStyle, ChatType
@@ -13,13 +16,19 @@ from redis.exceptions import RedisError
 from Emilia.application import LOGGER, db
 from Emilia.custom_filter import callbackquery, command
 from Emilia.database.blocklists import blocklist_snapshot, clear_reviewed_blocklist
-from Emilia.database.connection import get_connection
+from Emilia.database.connection import get_settings_groups, remember_settings_group
 from Emilia.database.rules import get_rules
 from Emilia.locales import tr
 from Emilia.services.group_setup import apply_antiflood, apply_setup, get_setup
 from Emilia.ui.keyboard import keyboard, link
-from Emilia.ui.message import Screen
-from Emilia.ui.moderation import blocklist_review, moderation
+from Emilia.ui.message import Screen, card_text
+from Emilia.ui.moderation import (
+    GROUPS_PER_PAGE,
+    blocklist_review,
+    blocklist_view,
+    group_picker,
+    group_settings,
+)
 from Emilia.ui.onboarding import (
     SetupOption,
     SetupValues,
@@ -205,6 +214,7 @@ async def onboarding_redirect(client, message, chat_id: int | None):
         if title is None:
             return await message.reply_text(tr("ui.settings.invalid_group"))
         current, configured = await get_setup(chat_id)
+        await remember_settings_group(bot_id(client), message.from_user.id, chat_id)
     except _READ_ERRORS:
         return await message.reply_text(tr("ui.settings.try_again"))
     draft = current if configured else SetupValues.for_new_group()
@@ -294,25 +304,67 @@ async def onboarding_pm_callback(client, query):
     await screen.edit(query.message)
 
 
+async def _settings_hub(chat_id: int, title: str) -> Screen:
+    (values, _), entries = await asyncio.gather(get_setup(chat_id), blocklist_snapshot(chat_id))
+    return group_settings(title, chat_id, values, len(entries))
+
+
+async def _settings_groups(client, user_id: int, page: int | None = None) -> Screen:
+    groups = await get_settings_groups(bot_id(client), user_id)
+    total = max(1, (len(groups) + GROUPS_PER_PAGE - 1) // GROUPS_PER_PAGE)
+    number = min(page or 0, total - 1)
+
+    async def visible(chat_id: int):
+        try:
+            if member_is_admin(await _admin(client, chat_id, user_id)):
+                return await _group_title(client, chat_id)
+        except _LOOKUP_ERRORS:
+            pass
+        return None
+
+    items = groups[number * GROUPS_PER_PAGE : (number + 1) * GROUPS_PER_PAGE]
+    names = await asyncio.gather(*(visible(chat_id) for chat_id in items))
+    available = [(chat_id, name) for chat_id, name in zip(items, names, strict=True) if name]
+    if page is None and len(groups) == 1 and available:
+        return await _settings_hub(*available[0])
+    return group_picker(available, number, total)
+
+
 async def settings_redirect(client, message, chat_id: int | None):
     if not message.from_user:
         return
+    actor = message.from_user.id
     try:
         if chat_id is None:
-            connection = await get_connection(message.from_user.id)
-            if connection and connection.get("connection"):
-                chat_id = connection.get("connected_chat")
-        if chat_id is None:
-            return await message.reply_text(tr("ui.settings.intro"))
-        if not member_is_admin(await _admin(client, chat_id, message.from_user.id)):
-            return await message.reply_text(tr("ui.settings.admin_required"))
-        title = await _group_title(client, chat_id)
-        if title is None:
-            return await message.reply_text(tr("ui.settings.invalid_group"))
-        values, _ = await get_setup(chat_id)
+            screen = await _settings_groups(client, actor)
+        else:
+            if not member_is_admin(await _admin(client, chat_id, actor)):
+                return await message.reply_text(tr("ui.settings.admin_required"))
+            title = await _group_title(client, chat_id)
+            if title is None:
+                return await message.reply_text(tr("ui.settings.invalid_group"))
+            await remember_settings_group(bot_id(client), actor, chat_id)
+            screen = await _settings_hub(chat_id, title)
     except _READ_ERRORS:
         return await message.reply_text(tr("ui.settings.try_again"))
-    await moderation(title, chat_id, values.antiflood).reply(message)
+    await screen.reply(message)
+
+
+@callbackquery(r"gs:groups(?::[0-9]{1,4})?$", access=CallbackAccess(public=True))
+async def group_selector_callback(client, query):
+    if not _private_actor(query):
+        return await query.answer()
+    _, _, *parts = query.data.split(":")
+    try:
+        screen = await _settings_groups(
+            client,
+            query.from_user.id,
+            int(parts[0]) if parts else None,
+        )
+    except _READ_ERRORS:
+        return await query.answer(tr("ui.settings.try_again"), show_alert=True)
+    await query.answer()
+    await screen.edit(query.message)
 
 
 @command("settings", description="Open this group’s settings in private.")
@@ -322,7 +374,7 @@ async def settings_command(client, message):
     if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         return
     screen = Screen(
-        tr("ui.settings.group_intro"),
+        card_text(tr("ui.group_settings"), escape(tr("ui.settings.group_intro"))),
         keyboard(
             (
                 link(
@@ -337,28 +389,41 @@ async def settings_command(client, message):
 
 
 @callbackquery(
-    r"gs:-[0-9]{1,16}:(?:open|review|check|flood:[01])$", access=CallbackAccess(public=True)
+    r"gs:-[0-9]{1,16}:(?:open|review|check|list:[0-9]{1,3}|clear:[0-9]{1,3}|toggle:(?:welcome|antiflood|captcha):[01])$",
+    access=CallbackAccess(public=True),
 )
 async def group_settings_callback(client, query):
     if not _private_actor(query):
         return await query.answer()
     _, target, action, *args = query.data.split(":")
     chat_id = int(target)
+    stale = False
     try:
         admin = await _admin(client, chat_id, query.from_user.id)
         if not member_is_admin(admin):
             return await query.answer(tr("ui.settings.admin_required"), show_alert=True)
         title = await _group_title(client, chat_id)
         if title is None:
-            return await query.answer(tr("ui.settings.invalid_group"))
-        if action == "review":
-            if not member_has_permission(admin, owner=True):
+            return await query.answer(tr("ui.settings.invalid_group"), show_alert=True)
+        owner = member_has_permission(admin, owner=True)
+        if action in {"review", "list"}:
+            entries = await blocklist_snapshot(chat_id)
+            screen = blocklist_view(
+                title, chat_id, entries, int(args[0]) if args else 0, owner=owner
+            )
+        elif action == "clear":
+            if not owner:
                 return await query.answer(tr("ui.settings.owner_required"), show_alert=True)
             entries = await blocklist_snapshot(chat_id)
             if not entries:
                 return await query.answer(tr("ui.settings.no_entries"), show_alert=True)
             token = await stash(
-                {"action": "clear_blocklist", "target": chat_id, "entries": entries},
+                {
+                    "action": "clear_blocklist",
+                    "target": chat_id,
+                    "entries": entries,
+                    "page": int(args[0]),
+                },
                 ttl=900,
                 client=client,
                 user_id=query.from_user.id,
@@ -371,14 +436,13 @@ async def group_settings_callback(client, query):
                 confirm=f"gsc:{token}:clear",
                 cancel=f"gsc:{token}:cancel",
             )
-        elif action in {"flood", "check"}:
-            if not member_has_permission(admin, "can_restrict_members"):
+        elif action == "toggle":
+            option, enabled = SetupOption(args[0]), args[1] == "1"
+            if denied := _missing_admin_rights(admin, {option}):
                 return await query.answer(
-                    tr("ui.settings.user_rights", rights=tr(_RIGHTS["can_restrict_members"])),
-                    show_alert=True,
+                    tr("ui.settings.user_rights", rights=", ".join(denied)), show_alert=True
                 )
-            required = _needed_bot_rights({SetupOption.ANTIFLOOD})
-            if missing := await _missing_rights(client, chat_id, required):
+            if missing := await _missing_rights(client, chat_id, _needed_bot_rights({option})):
                 screen = setup_permissions(
                     title,
                     missing,
@@ -386,21 +450,26 @@ async def group_settings_callback(client, query):
                     back=f"gs:{chat_id}:open",
                 )
             else:
-                if action == "flood":
-                    enabled = await apply_antiflood(chat_id, args[0] == "1")
+                if option is SetupOption.ANTIFLOOD:
+                    stale = await apply_antiflood(chat_id, enabled) != enabled
                 else:
-                    values, _ = await get_setup(chat_id)
-                    enabled = values.antiflood
-                screen = moderation(title, chat_id, enabled)
+                    original, _ = await get_setup(chat_id)
+                    saved, _ = await apply_setup(
+                        chat_id, original, original.choose(option, enabled)
+                    )
+                    stale = not saved
+                screen = await _settings_hub(chat_id, title)
         else:
-            values, _ = await get_setup(chat_id)
-            screen = moderation(title, chat_id, values.antiflood)
+            screen = await _settings_hub(chat_id, title)
     except _WRITE_ERRORS:
         LOGGER.exception("Group settings failed for %s", chat_id)
-        return await query.answer(tr("ui.settings.unconfirmed"), show_alert=True)
+        return await query.answer(tr("ui.settings.try_again"), show_alert=True)
     except _LOOKUP_ERRORS:
         return await query.answer(tr("ui.settings.try_again"), show_alert=True)
-    await query.answer()
+    if stale:
+        await query.answer(tr("ui.settings.stale"), show_alert=True)
+    else:
+        await query.answer()
     await screen.edit(query.message)
 
 
@@ -431,7 +500,7 @@ async def confirm_group_blocklist(client, query):
         if not await unstash(token, **origin, consume=True):
             return await query.answer(tr("ui.settings.expired_review"), show_alert=True)
         cleared = action == "clear" and await clear_reviewed_blocklist(chat_id, reviewed["entries"])
-        values, _ = await get_setup(chat_id)
+        entries = await blocklist_snapshot(chat_id)
     except _WRITE_ERRORS:
         LOGGER.exception("Blocklist confirmation failed")
         return await query.answer(tr("ui.settings.unconfirmed"), show_alert=True)
@@ -444,4 +513,6 @@ async def confirm_group_blocklist(client, query):
             tr("ui.settings.cleared" if cleared else "ui.settings.changed_blocklist"),
             show_alert=not cleared,
         )
-    await moderation(title, chat_id, values.antiflood).edit(query.message)
+    await blocklist_view(
+        title, chat_id, entries, reviewed["page"], owner=member_has_permission(admin, owner=True)
+    ).edit(query.message)

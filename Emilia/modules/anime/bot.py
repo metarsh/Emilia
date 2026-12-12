@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pyrogram import Client, filters
-from pyrogram.enums import ButtonStyle, ChatType, ParseMode
+from pyrogram.enums import ChatType, ParseMode
 from pyrogram.types import (
     CallbackQuery,
     ChatAdministratorRights,
@@ -19,20 +19,20 @@ from Emilia.config import Config
 from Emilia.custom_filter import callbackquery, command, listen
 from Emilia.database.common import atomic_upsert
 from Emilia.locales import tr
-from Emilia.locales.help import ANIME_HELP, HELP_PAGES, HelpPage
+from Emilia.locales.help import HELP_PAGES
 from Emilia.services.anime_maintenance import apply_cleanup, cleanup_candidates
+from Emilia.ui.anime import ANIME_SECTIONS, anime_handoff, anime_menu
+from Emilia.ui.help import guide_detail
 from Emilia.utils.allowlist import is_telegram_invite_url
-from Emilia.utils.anime import AUTH_USERS, get_user_from_channel
+from Emilia.utils.anime import AUTH_USERS
 from Emilia.utils.cb_token import stash, unstash
 from Emilia.utils.chat_status import has_chat_permission
-from Emilia.utils.client_context import bot_username
+from Emilia.utils.client_context import bot_name, bot_username
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.forward_origin import fwd_chat
 from Emilia.utils.get_user import normalize_peer
-from Emilia.utils.help_rendering import show_help_page
-from Emilia.utils.menu_guard import CallbackAccess, remember_menu
-from Emilia.utils.message_actor import actor_user
+from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.operator import evaluate_command, operator_only, terminal_command
 
 USERS = db["USERS"]
@@ -80,51 +80,12 @@ async def db_cleanup(client: Client, message: Message):
 @command("anihelp", disable=True)
 @anonadmin_checker(named=True, allow_channel=True)
 async def anime_help(client: Client, message: Message):
-    gid = message.chat.id
-    bot_us = bot_username(client)
-    if actor_user(message) is not None:
-        id_ = actor_user(message).id
-    else:
-        await show_help_page(
-            client,
-            message,
-            HelpPage("anime", "Anime", tr("anime.bot.click_below_button_for_bot_help")),
-            InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            tr("buttons.help"),
-                            url=f"https://t.me/{bot_us}/?start=anihelp",
-                            style=ButtonStyle.PRIMARY,
-                        )
-                    ]
-                ]
-            ),
-        )
-        return
-    buttons = anime_help_keyboard(id_)
-    text = tr("anime.bot.small_guide_how_use_basic_commands_use_ping")
-    if gid == id_ or id_ in Config.DEV_USERS:
-        sent = await show_help_page(client, message, HelpPage("anime", "Anime", text), buttons)
-        if sent is not None:
-            await remember_menu(sent, id_, client=client)
-    else:
-        await show_help_page(
-            client,
-            message,
-            HelpPage("anime", "Anime", tr("anime.bot.click_below_button_for_bot_help")),
-            InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            tr("buttons.help"),
-                            url=f"https://t.me/{bot_username(client)}/?start=anihelp",
-                            style=ButtonStyle.PRIMARY,
-                        )
-                    ]
-                ]
-            ),
-        )
+    screen = (
+        anime_menu()
+        if message.chat.type == ChatType.PRIVATE
+        else anime_handoff(bot_username(client))
+    )
+    await screen.reply(message)
 
 
 _CONNECTION_ACTIONS = {
@@ -232,56 +193,19 @@ async def connect_shared_channel(client: Client, message: Message):
 
 
 @callbackquery(
-    filters=filters.regex(pattern="helppp_(.*)"),
-    access=CallbackAccess(account_resolver=get_user_from_channel),
+    r"anime-menu:(?:home|search|discover|account|group)$", access=CallbackAccess(public=True)
 )
-async def anime_help_page(client: Client, cq: CallbackQuery):
-    await cq.answer()
-    kek, qry, user = cq.data.split("_")
-    page = ANIME_HELP.get(qry)
-    if page is None:
-        return
-    btn = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    tr("buttons.back"),
-                    callback_data=f"hlplist_{user}",
-                    style=ButtonStyle.PRIMARY,
-                )
-            ]
-        ]
-    )
-    await show_help_page(client, cq.message, page, btn, edit=True)
-
-
-@callbackquery(
-    filters=filters.regex(pattern="hlplist_(.*)"),
-    access=CallbackAccess(account_resolver=get_user_from_channel),
-)
-async def anime_help_index(client: Client, cq: CallbackQuery):
-    await cq.answer()
-    user = cq.data.split("_")[1]
-    buttons = anime_help_keyboard(user)
-    text = tr("anime.bot.small_guide_how_use_basic_commands_use_start")
-    await show_help_page(client, cq.message, HelpPage("anime", "Anime", text), buttons, edit=True)
-
-
-def anime_help_keyboard(user):
-    but_rc = []
-    buttons = []
-    order = dict.fromkeys((*HELP_PAGES["anime"].children, *ANIME_HELP))
-    for slug in order:
-        page = ANIME_HELP.get(slug)
-        if page is None:
-            continue
-        but_rc.append(InlineKeyboardButton(page.title, callback_data=f"helppp_{page.id}_{user}"))
-        if len(but_rc) == 2:
-            buttons.append(but_rc)
-            but_rc = []
-    if len(but_rc) != 0:
-        buttons.append(but_rc)
-    return InlineKeyboardMarkup(buttons)
+async def anime_menu_callback(client: Client, query: CallbackQuery):
+    if query.message.chat.type != ChatType.PRIVATE:
+        return await query.answer()
+    action = query.data.split(":", 1)[1]
+    if action == "home":
+        screen = anime_menu()
+    else:
+        page = HELP_PAGES[dict(ANIME_SECTIONS)[action]]
+        screen = guide_detail(page, bot_name=bot_name(client), back="anime-menu:home")
+    await query.answer()
+    await screen.edit(query.message)
 
 
 @command("anistats", access="developer")

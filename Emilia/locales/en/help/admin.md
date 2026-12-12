@@ -18,6 +18,7 @@ Replace `<...>` with required input; `[...]` is optional. Do not type those brac
 
 **Admin commands:**
 
+- `/settings`: Open the group’s Welcome, Antiflood, Captcha, and Blocklist settings in private.
 - `/promote [user] [title]`: Give someone rights to invite users, change group info, delete messages, and pin messages.
 - `/fullpromote [user] [title]`: Give the same rights plus permission to ban users, add admins, and manage voice chats.
 - `/demote [user]`: Remove someone's admin rights.

@@ -20,7 +20,9 @@ Replace `<...>` with required input; `[...]` is optional. Do not type those brac
 - `/kick [user] [reason]`: Remove a member while allowing them to rejoin.
 - `/dkick [reason]`: Reply to a message to kick its sender and delete that message.
 - `/skick [user] [reason]`: Kick a member without sending a confirmation message.
-- `/mute [user] [reason]`: Stop a member sending messages or adding reactions. Use `/dmute` by reply to also delete their message. `/smute` removes your command and sends no confirmation.
+- `/mute [user] [reason]`: Stop a member from sending messages or adding reactions.
+- `/dmute [reason]`: Reply to mute the sender and delete their message.
+- `/smute [user] [reason]`: Mute a member and remove your command without sending a confirmation.
 - `/tmute [user] <duration> [reason]`: Mute a member for a set time. Alias: `/tempmute`.
 - `/unmute [user]`: Restore a muted member's sending permissions.
 - `/dnd [on|off]`: View or change whether new members without usernames are kicked. Bots and protected admins are excluded.

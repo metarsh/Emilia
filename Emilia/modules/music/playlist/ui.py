@@ -147,6 +147,8 @@ def render_root(
                 ),
             ]
         )
+    else:
+        rows.append([_back_button("help:start")])
     return text, InlineKeyboardMarkup(rows)
 
 

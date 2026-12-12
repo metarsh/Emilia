@@ -11,7 +11,7 @@ from pyrogram.types import LinkPreviewOptions
 from Emilia.locales import tr
 
 from .keyboard import callback, keyboard, link
-from .message import Screen, expandable, linked_text, public_web_url
+from .message import Screen, card_text, expandable, public_web_url
 
 
 def home(
@@ -19,31 +19,27 @@ def home(
     username: str,
     *,
     portrait_url: str | None,
-    settings_url: str,
     has_playlists: bool = True,
 ) -> Screen:
     if not re.fullmatch(r"[a-zA-Z0-9_]{1,32}", username):
         raise ValueError("Expected a Telegram username without an @ prefix")
     bot_url = f"https://t.me/{username}"
-    title = escape(name)
     preview = LinkPreviewOptions(is_disabled=True)
-    if portrait_url and public_web_url(portrait_url):
-        title = linked_text(name, portrait_url)
-        preview = LinkPreviewOptions(
-            url=portrait_url, prefer_large_media=True, show_above_text=False
-        )
+    portrait = portrait_url if public_web_url(portrait_url) else None
+    if portrait:
+        preview = LinkPreviewOptions(url=portrait, prefer_large_media=True, show_above_text=False)
 
-    media_buttons = [link(tr("ui.home.anime"), f"{bot_url}?start=anihelp")]
+    media_buttons = [callback(tr("ui.home.anime"), "anime-menu:home")]
     if has_playlists:
-        media_buttons.insert(0, link(tr("start.playlists"), f"{bot_url}?start=playlists"))
+        media_buttons.insert(0, callback(tr("start.playlists"), "help:playlists"))
     intro_key = "ui.home.intro" if has_playlists else "ui.home.intro_clone"
     return Screen(
-        f"<b>{title}</b>\n{escape(tr(intro_key))}",
+        card_text(name, escape(tr(intro_key)), title_url=portrait),
         keyboard(
             (link(tr("start.add_to_group"), f"{bot_url}?startgroup", style=ButtonStyle.PRIMARY),),
             (
-                callback(tr("ui.home.explore"), "help:home"),
-                link(tr("ui.group_settings"), settings_url),
+                callback(tr("ui.home.commands"), "help:home"),
+                callback(tr("ui.home.settings"), "gs:groups"),
             ),
             tuple(media_buttons),
         ),
@@ -117,7 +113,7 @@ def quick_setup(group: str, chat_id: int, baseline: SetupValues, draft: SetupVal
         tr("ui.setup.explain.captcha"),
         tr("ui.setup.explain.scope"),
     )
-    text = f"<b>{escape(tr('ui.setup.title'))}</b>\n{_setup_lines(group, draft)}\n{details}"
+    text = card_text(tr("ui.setup.title"), _setup_lines(group, draft), details)
     choices = [
         tuple(
             callback(
@@ -145,13 +141,15 @@ def quick_setup(group: str, chat_id: int, baseline: SetupValues, draft: SetupVal
 
 
 def setup_permissions(group: str, rights: tuple[str, ...], *, retry: str, back: str) -> Screen:
-    text = "\n".join(
-        (
-            f"<b>{escape(tr('ui.setup.permissions'))}</b>",
-            escape(tr("ui.group", group=group)),
-            escape(tr("ui.setup.grant", rights=", ".join(rights))),
-            escape(tr("ui.setup.permissions_path")),
-        )
+    text = card_text(
+        tr("ui.setup.permissions"),
+        "\n".join(
+            (
+                escape(tr("ui.group", group=group)),
+                escape(tr("ui.setup.grant", rights=", ".join(rights))),
+                escape(tr("ui.setup.permissions_path")),
+            )
+        ),
     )
     return Screen(
         text,
@@ -164,7 +162,7 @@ def setup_permissions(group: str, rights: tuple[str, ...], *, retry: str, back: 
 
 def setup_saved(group: str, confirmed: SetupValues, *, settings: str) -> Screen:
     return Screen(
-        f"<b>{escape(tr('ui.setup.saved'))}</b>\n{_setup_lines(group, confirmed)}",
+        card_text(tr("ui.setup.saved"), _setup_lines(group, confirmed)),
         keyboard((callback(tr("ui.group_settings"), settings),)),
     )
 
@@ -172,7 +170,7 @@ def setup_saved(group: str, confirmed: SetupValues, *, settings: str) -> Screen:
 def group_home(name: str, username: str, chat_id: int) -> Screen:
     bot_url = f"https://t.me/{username}?start="
     return Screen(
-        f"<b>{escape(tr('ui.group_home.title', name=name))}</b>\n{escape(tr('ui.group_home.intro'))}",
+        card_text(tr("ui.group_home.title", name=name), escape(tr("ui.group_home.intro"))),
         keyboard(
             (link(tr("ui.setup.title"), f"{bot_url}onboard_{chat_id}", style=ButtonStyle.PRIMARY),),
             (
