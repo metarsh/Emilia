@@ -7,10 +7,11 @@ from pyrogram.errors import MessageDeleteForbidden, RPCError
 from pyrogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     LinkPreviewOptions,
 )
 
-from Emilia.application import db
+from Emilia.application import LOGGER, db
 from Emilia.config import Config
 from Emilia.custom_filter import callbackquery, command
 from Emilia.locales import tr
@@ -62,6 +63,35 @@ async def build_start_message(client):
         has_playlists=not getattr(client, "is_clone", False),
     )
     return screen, picture.get("file_id")
+
+
+async def show_home(client, message, *, edit=False):
+    screen, photo = await build_start_message(client)
+    if photo:
+        try:
+            if edit:
+                return await client.edit_message_media(
+                    message.chat.id,
+                    message.id,
+                    InputMediaPhoto(photo, caption=screen.text, parse_mode=screen.parse_mode),
+                    show_caption_above_media=True,
+                    reply_markup=screen.reply_markup,
+                )
+            return await message.answer_photo(
+                photo,
+                caption=screen.text,
+                parse_mode=screen.parse_mode,
+                reply_markup=screen.reply_markup,
+                show_caption_above_media=True,
+            )
+        except (RPCError, OSError):
+            LOGGER.debug(
+                "Could not show the saved Home photo; trying the linked portrait", exc_info=True
+            )
+
+    if edit:
+        return await screen.edit(message)
+    return await message.answer(screen.text, **screen.options())
 
 
 def about_keyboard():
@@ -117,19 +147,7 @@ async def starttt(client, message):
                     bot_id=current_bot_id,
                 )
 
-            screen, photo = await build_start_message(client)
-            if photo:
-                try:
-                    await message.reply_photo(
-                        photo,
-                        caption=screen.text,
-                        reply_markup=screen.reply_markup,
-                        parse_mode=screen.parse_mode,
-                    )
-                    return
-                except (RPCError, OSError):
-                    pass
-            await screen.reply(message)
+            await show_home(client, message)
         else:
             from Emilia.database.users import add_chat
 

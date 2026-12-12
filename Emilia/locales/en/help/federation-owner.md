@@ -1,15 +1,20 @@
 +++
-title = "Federation ownership"
+title = "Federation Owner"
 hidden = true
 +++
 
-# Federation ownership
+# Federation Owner
 
-Create a federation to share bans across your groups. I can help you manage its admins, subscriptions, logs, and ban backups.
+Start a federation, link your groups, and decide who helps run it.
 
 Replace `<...>` with required input; `[...]` is optional. Do not type those brackets.
 
-**Owner commands in private:**
+**Group owner commands:**
+
+- `/joinfed <federation_id>`: Link your group to a federation. Ask its owner for its ID.
+- `/leavefed`: Unlink your group from its federation.
+
+**Federation owner commands in private:**
 
 - `/newfed <name>`: Create your federation. You can own one, with a name up to 64 characters.
 - `/renamefed <name>`: Rename it using up to 64 characters.
@@ -17,7 +22,7 @@ Replace `<...>` with required input; `[...]` is optional. Do not type those brac
 - `/fednotif [on|off]`: View or change private ban notifications.
 - `/fedreason [on|off]`: View or change whether bans require a reason.
 
-**Owner commands in a group:**
+**Federation owner commands in a group:**
 
 - `/fpromote [user]`: Invite a user to become a federation admin. They must accept.
 - `/fdemote [user]`: Remove a federation admin.
@@ -37,6 +42,8 @@ For log commands, use your own federation-owner account with permission to chang
 
 **Examples:**
 
+- Join using the federation's ID:\
+  `/joinfed 12345678-1234-1234-1234-123456789abc`
 - Create a federation in private:\
   `/newfed Emilia community`
 - Export its bans:\

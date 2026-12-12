@@ -1,5 +1,6 @@
 +++
 title = "Info"
+button = "User info"
 children = ["stickers"]
 +++
 

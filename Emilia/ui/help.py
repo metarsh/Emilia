@@ -19,14 +19,18 @@ GUIDES = tuple(
         key=lambda guide: guide.title.casefold(),
     )
 )
-COMMAND = re.compile(r"^\s*[-*] `(/[a-z0-9_]+)\b[^`]*`.+", re.IGNORECASE)
 LIST_ITEM = re.compile(r"^\s*(?:[-*+] |\d+\. )")
 
 
 def find_guide(name: str) -> HelpPage | None:
     slug = name.casefold().strip()
     return HELP_PAGES.get(slug) or next(
-        (guide for guide in HELP_PAGES.values() if guide.title.casefold() == slug), None
+        (
+            guide
+            for guide in HELP_PAGES.values()
+            if slug == guide.title.casefold() or (guide.button and slug == guide.button.casefold())
+        ),
+        None,
     )
 
 
@@ -59,7 +63,7 @@ def directory(page: int = 0, *, missing: bool = False) -> Screen:
     total = max(1, (len(GUIDES) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(0, min(page, total - 1))
     buttons = [
-        callback(guide.title, f"help:guide:{page}:{guide.id}")
+        callback(guide.button or guide.title, f"help:guide:{page}:{guide.id}")
         for guide in GUIDES[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
     ]
     rows = [tuple(buttons[index : index + COLUMNS]) for index in range(0, len(buttons), COLUMNS)]
@@ -84,25 +88,6 @@ def _content(page: HelpPage, bot_name: str) -> str:
     )
 
 
-def _command_lines(text: str):
-    for line, outside in _lines_outside_code(text):
-        if outside and (match := COMMAND.match(line)):
-            yield match[1], line.strip()
-
-
-def _child_lists(page: HelpPage, bot_name: str, seen: set[str]):
-    for slug in page.children:
-        child = HELP_PAGES[slug]
-        rows = []
-        for command, line in _command_lines(_content(child, bot_name)):
-            if command not in seen:
-                seen.add(command)
-                rows.append(line)
-        if rows:
-            yield f"**{child.title}**\n\n" + "\n".join(rows)
-        yield from _child_lists(child, bot_name, seen)
-
-
 def _reference(text: str) -> str:
     sections = []
     for title, body in _sections(text):
@@ -112,9 +97,17 @@ def _reference(text: str) -> str:
         previous_item = previous_outside = False
         for line, outside in _lines_outside_code(body):
             item = outside and bool(LIST_ITEM.match(line))
-            if item and previous_outside and not previous_item and lines[-1].strip():
-                if not lines[-1].startswith((" ", "\t")) and not lines[-1].endswith("\\"):
-                    lines.append("")
+            if (
+                item
+                and previous_outside
+                and not previous_item
+                and lines[-1].strip()
+                and not lines[-1].startswith((" ", "\t"))
+            ):
+                lines.append("")
+            # Telegram already displays the newline. Drop the Markdown hard-break marker.
+            if outside and line.endswith("\\") and not line.endswith("\\\\"):
+                line = line[:-1]
             lines.append(line)
             previous_item, previous_outside = item, outside
         escaped = escape("\n".join(lines), quote=False)
@@ -138,28 +131,23 @@ def guide_detail(
 ) -> Screen:
     if origin is None:
         origin, trail = _default_route(page)
-    text = _content(page, bot_name)
-    commands = dict(_command_lines(text))
-    related = tuple(
-        escape(section, quote=False) for section in _child_lists(page, bot_name, set(commands))
-    )
-    reference = _reference(text)
-    if related and len("\n\n".join((reference, *related)).encode("utf-16-le")) // 2 > 3900:
-        # Keep the full command reference on large parent pages; the child guides carry their examples.
-        intro = escape(text.partition("\n\n")[0], quote=False)
-        reference = f"{intro}\n\n**{tr('ui.help.commands')}**\n\n" + escape(
-            "\n".join(commands.values()), quote=False
-        )
+    reference = _reference(_content(page, bot_name))
     buttons = [
-        callback(HELP_PAGES[slug].title, f"help:guide:{origin}:{'.'.join((*trail, page.id, slug))}")
+        callback(
+            HELP_PAGES[slug].button or HELP_PAGES[slug].title,
+            f"help:guide:{origin}:{'.'.join((*trail, page.id, slug))}",
+        )
         for slug in page.children
     ]
-    rows = [tuple(buttons[index : index + 2]) for index in range(0, len(buttons), 2)]
+    columns = 3 if len(buttons) == 3 and all(len(button.text) <= 10 for button in buttons) else 2
+    rows = [tuple(buttons[index : index + columns]) for index in range(0, len(buttons), columns)]
     if back is None:
         back = f"help:guide:{origin}:{'.'.join(trail)}" if trail else f"help:index:{origin}"
     rows.append((callback(tr("buttons.back"), back),))
     return Screen(
-        card_text(page.title, reference, *related), keyboard(*rows), parse_mode=ParseMode.DEFAULT
+        card_text(page.title, reference),
+        keyboard(*rows, columns=columns),
+        parse_mode=ParseMode.DEFAULT,
     )
 
 

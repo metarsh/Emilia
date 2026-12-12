@@ -46,9 +46,10 @@ async def help_button(client, query):
         return await query.answer()
     _, action, *parts = query.data.split(":")
     if action == "start":
-        from Emilia.modules.start.start import build_start_message
+        from Emilia.modules.start.start import show_home
 
-        screen, _ = await build_start_message(client)
+        await query.answer()
+        return await show_home(client, query.message, edit=True)
     elif action == "about":
         from Emilia.modules.start.start import about_keyboard
 

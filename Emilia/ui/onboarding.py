@@ -13,6 +13,11 @@ from Emilia.locales import tr
 from .keyboard import callback, keyboard, link
 from .message import Screen, card_text, expandable, public_web_url
 
+DEFAULT_PORTRAIT_URL = (
+    "https://pic-bstarstatic.akamaized.net/ugc/"
+    "9e98b6c8872450f3e8b19e0d0aca02deff02981f.jpg@1200w_630h_1e_1c_1f.webp"
+)
+
 
 def home(
     name: str,
@@ -24,10 +29,8 @@ def home(
     if not re.fullmatch(r"[a-zA-Z0-9_]{1,32}", username):
         raise ValueError("Expected a Telegram username without an @ prefix")
     bot_url = f"https://t.me/{username}"
-    preview = LinkPreviewOptions(is_disabled=True)
-    portrait = portrait_url if public_web_url(portrait_url) else None
-    if portrait:
-        preview = LinkPreviewOptions(url=portrait, prefer_large_media=True, show_above_text=False)
+    portrait = portrait_url if public_web_url(portrait_url) else DEFAULT_PORTRAIT_URL
+    preview = LinkPreviewOptions(url=portrait, prefer_large_media=True, show_above_text=False)
 
     media_buttons = [callback(tr("ui.home.anime"), "anime-menu:home")]
     if has_playlists:
@@ -114,16 +117,15 @@ def quick_setup(group: str, chat_id: int, baseline: SetupValues, draft: SetupVal
         tr("ui.setup.explain.scope"),
     )
     text = card_text(tr("ui.setup.title"), _setup_lines(group, draft), details)
-    choices = [
-        tuple(
+    choices = []
+    for option in SetupOption:
+        enabled = getattr(draft, option.value)
+        choices.append(
             callback(
-                f"{_option_label(option)} {_state(value)}",
-                setup_data(chat_id, baseline, draft.choose(option, value), "show"),
+                f"{_option_label(option)}: {_state(enabled)}",
+                setup_data(chat_id, baseline, draft.choose(option, not enabled), "show"),
             )
-            for value in (True, False)
         )
-        for option in SetupOption
-    ]
     return Screen(
         text,
         keyboard(
@@ -134,7 +136,8 @@ def quick_setup(group: str, chat_id: int, baseline: SetupValues, draft: SetupVal
                     style=ButtonStyle.PRIMARY,
                 ),
             ),
-            *choices,
+            (choices[0], choices[1]),
+            (choices[2],),
             (callback(tr("ui.setup.skip"), "help:start"),),
         ),
     )

@@ -1,5 +1,6 @@
 +++
 title = "Upload"
+button = "Files & ZIP"
 +++
 
 # Files and uploads

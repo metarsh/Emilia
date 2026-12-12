@@ -16,6 +16,7 @@ class HelpPage:
     children: tuple[str, ...] = ()
     hidden: bool = False
     anime: bool = False
+    button: str | None = None
 
     @property
     def body(self) -> str:
@@ -34,14 +35,17 @@ def load_help(language: str = "en") -> dict[str, HelpPage]:
         if len(parts) != 3 or parts[0].strip():
             raise ValueError(f"Help page needs TOML metadata between +++ lines: {path.name}")
         metadata = tomllib.loads(parts[1])
-        if set(metadata) - {"title", "children", "hidden", "anime"}:
+        if set(metadata) - {"title", "children", "hidden", "anime", "button"}:
             raise ValueError(f"Unknown help metadata field: {path.name}")
         if any(not isinstance(metadata.get(flag, False), bool) for flag in ("hidden", "anime")):
             raise ValueError(f"Help flags must be true or false: {path.name}")
         title = metadata.get("title")
+        button = metadata.get("button")
         children = metadata.get("children", [])
         if not isinstance(title, str) or not title.strip():
             raise ValueError(f"Help page needs a title: {path.name}")
+        if button is not None and (not isinstance(button, str) or not button.strip()):
+            raise ValueError(f"Invalid help button label: {path.name}")
         if not isinstance(children, list) or any(not isinstance(child, str) for child in children):
             raise ValueError(f"Help children must be a list of page slugs: {path.name}")
         content = parts[2].strip().removeprefix(f"# {title}").lstrip()
@@ -52,6 +56,7 @@ def load_help(language: str = "en") -> dict[str, HelpPage]:
             tuple(children),
             metadata.get("hidden", False),
             metadata.get("anime", False),
+            button,
         )
     for page in pages.values():
         for child in page.children:

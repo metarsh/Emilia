@@ -92,7 +92,7 @@ def blocklist_view(
     total = max(1, (count + BLOCKLIST_PER_PAGE - 1) // BLOCKLIST_PER_PAGE)
     page = max(0, min(page, total - 1))
     title = f"≡ {tr('ui.settings.blocklist')}"
-    summary = f"{tr('ui.group', group=group)}\n{_count_text(count)}"
+    summary = f"{tr('ui.group', group=group)}\n{_count_text(count) if count else tr('ui.settings.no_entries')}"
     if total > 1:
         summary += "\n" + tr("ui.settings.blocklist_more", page=page + 1, total=total)
     items = []

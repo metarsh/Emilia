@@ -1,11 +1,11 @@
 +++
-title = "Federation moderation"
+title = "Federation Admin"
 hidden = true
 +++
 
-# Federation moderation
+# Federation Admin
 
-I can ban a user across a federation, saving you from banning them in each group separately.
+Ban or unban someone across the federation in one step.
 
 Federation admins and owners can manage bans in a group belonging to that federation. In private chat, only the federation owner can use ban commands, and they apply to their own federation.
 
@@ -18,6 +18,10 @@ Replace `<...>` with required input; `[...]` is optional. Do not type those brac
 - `/fban [user] [reason]`: Ban a user across the federation. Include a reason if the owner requires one.
 - `/unfban [user] [reason]`: Remove a federation ban.
 - `/feddemoteme <federation_id>`: Give up your federation admin role. Alias: `/fdemoteme`.
+
+**Group admin commands:**
+
+- `/quietfed`: Toggle federation ban messages in this group.
 
 **Tips:**
 

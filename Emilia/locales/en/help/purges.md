@@ -1,5 +1,6 @@
 +++
 title = "Purges"
+button = "Delete messages"
 +++
 
 # Purges

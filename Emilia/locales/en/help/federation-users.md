@@ -1,13 +1,14 @@
 +++
-title = "Federation queries"
+title = "Federation user commands"
+button = "User Commands"
 hidden = true
 +++
 
-# Federation queries
+# Federation user commands
 
-I can show you a federation's information and help you check whether you are banned from it.
+Find a federation, see who runs it, or check your ban status.
 
-Use these lookups in private. In a group, you need group admin rights. Ask the federation owner for its ID, or have a group admin check `/chatfed` in a group that belongs to it.
+Use these lookups in private. In a group, you need group admin rights. Ask the federation owner for its ID if you don't know it.
 
 Replace `<...>` with required input; `[...]` is optional. Do not type those brackets.
 
@@ -17,6 +18,10 @@ Replace `<...>` with required input; `[...]` is optional. Do not type those brac
 - `/fedadmins [federation_id]`: List a federation's admins.
 - `/fedstat <federation_id>`: Check your own ban status in a federation.
 - `/myfeds`: List federations where you are an admin.
+
+**Group admin commands:**
+
+- `/chatfed`: View the group's federation and its ID.
 
 **Example:**
 
