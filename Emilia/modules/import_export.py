@@ -9,6 +9,7 @@ from Emilia.application import LOGGER, db
 from Emilia.config import Config
 from Emilia.custom_filter import callbackquery, command
 from Emilia.database.common import atomic_upsert
+from Emilia.database.filters import filter_names
 from Emilia.database.locks import invalidate_locks
 from Emilia.locales import tr
 from Emilia.utils.cache import blocklist_cache
@@ -451,5 +452,7 @@ async def _chatreset_cancel(client, query):
 async def invalidate_settings(chat_id, key):
     if key == "locks":
         await invalidate_locks(chat_id)
+    elif key == "filters":
+        await filter_names.invalidate_after_write(chat_id)
     elif key == "blocklists":
         await blocklist_cache.delete(f"bl:{chat_id}")

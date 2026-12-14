@@ -14,6 +14,7 @@ from Emilia.custom_filter import listen
 from Emilia.database import afk as db
 from Emilia.locales import tr
 from Emilia.utils.admins import get_time as get_readable_time
+from Emilia.utils.request_scope import mark_listener_command
 
 options = [
     tr("afk.here_afk"),
@@ -37,6 +38,7 @@ async def afk(client, message):
     text = message.text or ""
     for x in ["+afk", "/afk", "!afk", "?afk", ".afk", "brb", tr("afk.go_away")]:
         if text.lower().startswith(x):
+            mark_listener_command("afk")
             try:
                 reason = text.split(None, 1)[1]
             except IndexError:

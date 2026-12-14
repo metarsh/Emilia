@@ -1,5 +1,8 @@
+import logging
 import re
 from enum import Enum
+
+from pyrogram.errors import EntityBoundsInvalid
 
 from Emilia.utils.message_content import FormattedText, formatted_text
 
@@ -104,16 +107,26 @@ async def send_saved_message(
     if reply_message_id is not None:
         options["reply_parameters"] = ReplyParameters(message_id=reply_message_id)
     if kind is SavedMessageType.text:
-        return await client.send_message(
-            text=native.text,
-            entities=native.entities,
-            parse_mode=ParseMode.DISABLED,
-            link_preview_options=LinkPreviewOptions(is_disabled=preview_disabled),
-            **options,
-        )
-    options[kind.name] = content
-    if kind not in (SavedMessageType.sticker, SavedMessageType.video_note):
+        send = client.send_message
+        options["text"] = native.text
+        options["link_preview_options"] = LinkPreviewOptions(is_disabled=preview_disabled)
+        entity_key = "entities"
+    else:
+        send = getattr(client, f"send_{kind.name}")
+        options[kind.name] = content
+        if kind in (SavedMessageType.sticker, SavedMessageType.video_note):
+            return await send(**options)
         options["caption"] = native.text
-        options["caption_entities"] = native.entities
-        options["parse_mode"] = ParseMode.DISABLED
-    return await getattr(client, f"send_{kind.name}")(**options)
+        entity_key = "caption_entities"
+
+    options["parse_mode"] = ParseMode.DISABLED
+    options[entity_key] = native.valid_entities()
+    if len(options[entity_key]) != len(native.entities):
+        logging.getLogger(__name__).warning("Removed invalid saved %s formatting", kind.name)
+    try:
+        return await send(**options)
+    except EntityBoundsInvalid:
+        if not options[entity_key]:
+            raise
+        logging.getLogger(__name__).warning("Telegram rejected saved %s formatting", kind.name)
+        return await send(**{**options, entity_key: []})

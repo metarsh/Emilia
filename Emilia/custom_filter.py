@@ -16,6 +16,7 @@ from pyrogram.handlers import CallbackQueryHandler
 from Emilia.application import LOGGER, pgram
 from Emilia.config import Config
 from Emilia.locales import tr
+from Emilia.utils import performance
 from Emilia.utils.ads import (
     mark_pyrogram_command_message,
     reset_ad_context,
@@ -58,6 +59,7 @@ def unified_wrapper(
     access="public",
     require_reply=False,
     callback_access=CallbackAccess(),
+    count_command=True,
 ):
     if getattr(func, "_emilia_command_name", None) == command_name:
         if command_name != "callback_query":
@@ -79,6 +81,16 @@ def unified_wrapper(
         chat = getattr(message, "chat", None)
         chat_id = chat.id if chat else None
         message_id = getattr(message, "id", None)
+        # Preserve distinct aliases without ever using arbitrary input as a metric key.
+        metric_name = command_name
+        tokens = getattr(message, "command", None)
+        if (
+            count_command
+            and isinstance(tokens, (list, tuple))
+            and tokens
+            and tokens[0] in command_name.split("|")
+        ):
+            metric_name = tokens[0]
         previous_context = reset_context(message)
 
         start_time = time.perf_counter()
@@ -159,7 +171,6 @@ def unified_wrapper(
         except Exception as e:
             error_text = telegram_error_text(e)
             if error_text:
-                await report_error(command_name, e, **metadata)
                 LOGGER.warning(
                     "command_rejected",
                     extra={"emilia": {**metadata, "event": "command_rejected", "error": str(e)}},
@@ -219,8 +230,19 @@ def unified_wrapper(
             COMMAND_ERRORS.reset(errors_token)
             COMMAND_HELP.reset(help_token)
             REQUEST_SCOPE.reset(request_token)
-            track_command(command_name)
-            observe_request(round((time.perf_counter() - start_time) * 1000), request.timing())
+            elapsed = round((time.perf_counter() - start_time) * 1000)
+            action = metric_name if count_command else request.listener_command
+            if action in {"callback_query", "inline_query"}:
+                performance.count(f"interaction:{action}")
+                performance.duration(f"interaction_ms:{action}", elapsed)
+            elif action:
+                track_command(action)
+                performance.duration(f"command_ms:{action}", elapsed)
+                performance.duration(f"reply_ms:{action}", request.first_reply_ms)
+            else:
+                performance.count(f"listener:{command_name}")
+            if action:
+                observe_request(elapsed, request.timing())
             if LOGGER.isEnabledFor(logging.DEBUG):
                 LOGGER.debug("request_timing", extra={"emilia": {**metadata, **request.timing()}})
 
@@ -493,7 +515,9 @@ def inlinequery(
 
 def listen(filters=None, name: str | None = None):
     def decorator(func):
-        wrapped_func = unified_wrapper(func, command_name=name or func.__name__)
+        wrapped_func = unified_wrapper(
+            func, command_name=name or func.__name__, count_command=False
+        )
         _PENDING_LISTENERS.append(
             (
                 pyrogram.handlers.MessageHandler(wrapped_func, filters),

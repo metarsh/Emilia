@@ -25,6 +25,7 @@ from Emilia.services.telegram_jobs import enqueue
 from Emilia.utils import http
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.menu_guard import CallbackAccess
+from Emilia.utils.message_actor import actor_user
 from Emilia.utils.net_guard import is_safe_url
 
 clone_db = db.clone
@@ -474,10 +475,14 @@ async def set_startpic(client, message):
     if not getattr(client, "is_clone", False):
         return await message.reply_text(tr("clone.this_feature_is_only_available_in_cloned"))
 
+    sender = actor_user(message)
+    if sender is None:
+        return await message.reply_text(tr("clone.personal_account_required"))
+
     me = client.me or await client.get_me()
     clone_info = await get_clone_info_by_bot_id(me.id)
 
-    if not clone_info or message.from_user.id != clone_info.get("owner_id"):
+    if not clone_info or sender.id != clone_info.get("owner_id"):
         return await message.reply_text(tr("clone.you_are_not_authorized_to_set_the"))
 
     reply_message = message.reply_to_message
@@ -617,11 +622,15 @@ async def broadcast(client, message):
     if not message.reply_to_message:
         return await reply_usage(message)
 
+    sender = actor_user(message)
+    if sender is None:
+        return await message.reply_text(tr("clone.personal_account_required"))
+
     me = client.me or await client.get_me()
     bot_id = me.id
     clone_info = await get_clone_info_by_bot_id(bot_id)
 
-    if not clone_info or message.from_user.id != clone_info.get("owner_id"):
+    if not clone_info or sender.id != clone_info.get("owner_id"):
         return await message.reply_text(tr("clone.you_are_not_authorized_to_use_this"))
 
     args = message.text.split(None, 1)
@@ -660,7 +669,7 @@ async def broadcast(client, message):
         "clone_broadcast",
         message,
         targets=targets,
-        owner_id=message.from_user.id,
+        owner_id=sender.id,
         chat_id=message.chat.id,
         source_id=reply.id,
         status_id=wait.id,
@@ -671,9 +680,13 @@ async def broadcast(client, message):
 async def clone_stats(client, message):
     if not getattr(client, "is_clone", False):
         return await message.reply_text(tr("clone.use_this_command_in_your_cloned_bot"))
+    sender = actor_user(message)
+    if sender is None:
+        return await message.reply_text(tr("clone.personal_account_required"))
+
     me = client.me or await client.get_me()
     clone_info = await get_clone_info_by_bot_id(me.id)
-    if not clone_info or message.from_user.id != clone_info.get("owner_id"):
+    if not clone_info or sender.id != clone_info.get("owner_id"):
         return await message.reply_text(tr("clone.only_the_clone_owner_can_use_this"))
     users = await db.users.count_documents({"bot_ids": me.id})
     chats = await db.chats.count_documents({"bot_ids": me.id})

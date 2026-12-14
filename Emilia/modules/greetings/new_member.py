@@ -19,6 +19,7 @@ from Emilia.locales import tr
 from Emilia.modules.greetings.captcha import button_captcha, text_captcha
 from Emilia.modules.greetings.group_onboarding import send_group_onboarding
 from Emilia.services import captcha
+from Emilia.services.outbound import automatic_send
 from Emilia.utils.auth import is_dev, is_owner
 from Emilia.utils.button_gen import button_markdown_parser
 from Emilia.utils.chat_status import bot_has_permission, is_user_admin
@@ -146,13 +147,21 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
             if CaptchaButton:
                 await _send_captcha_prompt(client, chat_id, CaptchaButton, challenge)
             return
+
+        # A captcha is time-critical. Its prompt must reach newly restricted users.
+        async def welcome_send(send, *args, **kwargs):
+            if CaptchaButton:
+                return await send(*args, **kwargs)
+            return await automatic_send(client, chat_id, "welcome", send, *args, **kwargs)
+
         try:
             greeting = await GetWelcome(chat_id)
             if greeting and greeting[1]:
                 Content, Text, DataType = greeting
                 Text, buttons = button_markdown_parser(Text)
                 reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
-                WelcomeSentMessage = await SendWelcomeMessage(
+                WelcomeSentMessage = await welcome_send(
+                    SendWelcomeMessage,
                     client,
                     message,
                     NewUserJson,
@@ -163,8 +172,10 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
                 )
             else:
                 Text = await DefaultWelcomeFillings(message, DEFAUT_WELCOME, NewUserJson)
-                WelcomeSentMessage = await client.send_message(chat_id=chat_id, text=Text)
+                WelcomeSentMessage = await welcome_send(client.send_message, chat_id, text=Text)
             if WelcomeSentMessage is None:
+                if not CaptchaButton:
+                    return
                 raise RuntimeError("The welcome message was not sent")
         except MUTED_CHAT_ERRORS:
             return

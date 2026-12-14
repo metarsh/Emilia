@@ -4,6 +4,7 @@ import logging
 import os
 import tempfile
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 
 from pymongo import UpdateOne
@@ -11,6 +12,7 @@ from pymongo.errors import BulkWriteError, PyMongoError
 
 from Emilia.application import db
 from Emilia.config import Config
+from Emilia.utils import performance
 
 LOGGER = logging.getLogger(__name__)
 
@@ -116,6 +118,20 @@ class WriteBuffer:
                     raise BufferError("Database write backlog is full; update was not accepted")
                 self.users_buffer[user_id] = {"username": None, "chats": {}, "bot_ids": set()}
             entry = self.users_buffer[user_id]
+            performance.count("writes:users:received")
+            chat = entry["chats"].get(chat_id)
+            if (
+                "revision" in entry
+                and (not username or entry["username"] == username)
+                and (not bot_id or bot_id in entry["bot_ids"])
+                and (
+                    forwarded
+                    or chat_id is None
+                    or (chat is not None and (not chat_title or chat["chat_title"] == chat_title))
+                )
+            ):
+                performance.count("writes:users:duplicate")
+                return
             if username:
                 entry["username"] = username
             if not forwarded and chat_id is not None:
@@ -138,6 +154,14 @@ class WriteBuffer:
                     raise BufferError("Database write backlog is full; update was not accepted")
                 self.chats_buffer[chat_id] = {"chat_title": None, "bot_ids": set()}
             entry = self.chats_buffer[chat_id]
+            performance.count("writes:chats:received")
+            if (
+                "revision" in entry
+                and (not chat_title or chat_title == entry["chat_title"])
+                and (not bot_id or bot_id in entry["bot_ids"])
+            ):
+                performance.count("writes:chats:duplicate")
+                return
             if chat_title:
                 entry["chat_title"] = chat_title
             if bot_id:
@@ -207,13 +231,16 @@ class WriteBuffer:
                     entry["revision"],
                     UpdateOne({id_field: key}, self._update(entry, user=user), upsert=True),
                 )
-                for key, entry in list(buffer.items())[: self.batch_size]
+                for key, entry in islice(buffer.items(), self.batch_size)
             ]
         if not batch:
             return True
         failed = set()
         try:
-            await collection.bulk_write([item[2] for item in batch], ordered=False)
+            result = await collection.bulk_write([item[2] for item in batch], ordered=False)
+            prefix = "writes:users" if user else "writes:chats"
+            performance.count(f"{prefix}:submitted", len(batch))
+            performance.count(f"{prefix}:unchanged", result.matched_count - result.modified_count)
         except BulkWriteError as exc:
             details = exc.details
             if details.get("writeConcernErrors"):

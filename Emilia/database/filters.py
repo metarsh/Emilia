@@ -4,7 +4,9 @@ from pymongo import ReturnDocument
 
 from Emilia.application import db
 from Emilia.database.common import atomic_find_one_and_update, named_array_update
+from Emilia.utils.cache import SimpleCache
 
+filter_names = SimpleCache(120, "filter_names")
 filters = db.filters
 MAX_FILTERS = 69
 
@@ -34,6 +36,7 @@ async def add_filter_db(
         return_document=ReturnDocument.AFTER,
         projection={"_id": 0, "filters": {"$elemMatch": {"filter_name": filter_name}}},
     )
+    await filter_names.invalidate_after_write(chat_id)
     return bool(doc.get("filters"))
 
 
@@ -41,10 +44,12 @@ async def stop_db(chat_id: int, filter_name: str):
     await filters.update_one(
         {"chat_id": chat_id}, {"$pull": {"filters": {"filter_name": filter_name}}}
     )
+    await filter_names.invalidate_after_write(chat_id)
 
 
 async def stop_all_db(chat_id: int):
     await filters.update_one({"chat_id": chat_id}, {"$set": {"filters": []}})
+    await filter_names.invalidate_after_write(chat_id)
 
 
 async def get_filter(chat_id: int, filter_name: str):
@@ -64,6 +69,10 @@ async def get_filter(chat_id: int, filter_name: str):
 
 
 async def get_filters_list(chat_id: int):
+    return await filter_names.get_or_load(chat_id, lambda: _load_filter_names(chat_id))
+
+
+async def _load_filter_names(chat_id: int):
     doc = await filters.find_one({"chat_id": chat_id}, {"_id": 0, "filters.filter_name": 1})
     if doc and doc.get("filters"):
         return [f.get("filter_name") for f in doc["filters"] if f.get("filter_name")]

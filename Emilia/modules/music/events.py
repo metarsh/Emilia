@@ -10,7 +10,7 @@ from pytgcalls.exceptions import (
     NoActiveGroupCall,
     NotInCallError,
 )
-from pytgcalls.types import ChatUpdate, StreamEnded
+from pytgcalls.types import ChatUpdate, GroupCallParticipant, StreamEnded
 
 from Emilia.application import pgram
 from Emilia.database.chats_settings import get_autoplay_setting_cached
@@ -51,6 +51,8 @@ from Emilia.modules.music.utils.store import (
     set_playback_message_id,
     set_queue_direct,
 )
+from Emilia.services.assistant_membership import AssistantUnavailable, _assistant_me
+from Emilia.services.rate_limit import claim_notice
 from Emilia.utils.errors import report_error
 from Emilia.utils.tasks import spawn
 
@@ -110,6 +112,10 @@ async def on_stream_end_handler(client, update: StreamEnded):
                     chat_id, now, now.get("requester_mention") or "User", "**Replaying**"
                 )
                 LOGGER.info("[Music] Replaying track in loop one for %s", chat_id)
+            except AssistantUnavailable as error:
+                await set_now_playing(chat_id, None)
+                await pgram.send_message(chat_id, str(error))
+                return
             except (ChannelPrivate, UserNotParticipant):
                 LOGGER.warning("[Music] Assistant lost membership during loop one for %s", chat_id)
                 await forget_assistant_membership(chat_id)
@@ -155,6 +161,10 @@ async def on_stream_end_handler(client, update: StreamEnded):
                     chat_id, nxt, nxt.get("requester_mention") or "User", "**Replaying**"
                 )
                 LOGGER.info("[Music] Replaying track in loop all for %s", chat_id)
+            except AssistantUnavailable as error:
+                await set_now_playing(chat_id, None)
+                await pgram.send_message(chat_id, str(error))
+                return
             except (ChannelPrivate, UserNotParticipant):
                 LOGGER.warning("[Music] Assistant lost membership during loop all for %s", chat_id)
                 await forget_assistant_membership(chat_id)
@@ -232,6 +242,9 @@ async def _play_next_available(chat_id, track, prev_settings, attempts: int = 3)
         try:
             track = await ensure_local_file(track)
             await _safe_play(chat_id, _make_stream(track))
+        except AssistantUnavailable as error:
+            await pgram.send_message(chat_id, str(error))
+            break
         except (ChannelPrivate, UserNotParticipant):
             LOGGER.warning("[Music] Assistant lost membership during autoplay for %s", chat_id)
             await forget_assistant_membership(chat_id)
@@ -312,7 +325,25 @@ async def on_chat_update_handler(client, update: ChatUpdate):
         await forget_assistant_membership(update.chat_id)
 
 
+async def on_participant_update(client, update):
+    participant = update.participant
+    if not (participant.muted and participant.muted_by_admin and music_runtime.ready):
+        return
+    me = await _assistant_me()
+    if participant.user_id != me.id or not await claim_notice(
+        f"music:muted:{me.id}:{update.chat_id}", 120
+    ):
+        return
+    mention = f"@{me.username}" if me.username else me.first_name or str(me.id)
+    await pgram.send_message(update.chat_id, tr("music.assistant_muted", assistant=mention))
+
+
 def register_voice_handlers(voice):
+    voice.on_update(
+        filters.call_participant(
+            GroupCallParticipant.Action.JOINED | GroupCallParticipant.Action.UPDATED
+        )
+    )(on_participant_update)
     voice.on_update(filters.stream_end())(on_stream_end_handler)
     voice.on_update(
         filters.chat_update(

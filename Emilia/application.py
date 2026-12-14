@@ -17,6 +17,7 @@ from Emilia.services.scheduler import ManagedScheduler
 from Emilia.services.telegram_client import EmiliaClient
 from Emilia.utils.ads import install_ad_hooks
 from Emilia.utils.json_codec import encode_json
+from Emilia.utils.performance import MongoTimings
 from Emilia.utils.trace import TRACE_ID
 from Emilia.utils.write_guard import install_write_guard
 
@@ -48,6 +49,15 @@ class JSONFormatter(logging.Formatter):
 _log_listener = None
 
 
+def _keep_client_log(record):
+    # Each clone registers hundreds of identical handlers. Keep the per-client summary.
+    return not (
+        record.levelno == logging.INFO
+        and isinstance(record.msg, str)
+        and record.msg.startswith(("[%s] [LOAD] ", "[%s] [UNLOAD] "))
+    )
+
+
 def _setup_emilia_logging():
     global _log_listener
 
@@ -71,6 +81,7 @@ def _setup_emilia_logging():
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     root.handlers = [qh]
+    logging.getLogger("pyrogram.client").addFilter(_keep_client_log)
 
     logger = logging.getLogger("Emilia")
     logger.setLevel(logging.INFO)
@@ -103,6 +114,7 @@ class Runtime:
         self.scheduler = ManagedScheduler(timezone=Config.TIMEZONE)
         self.mongo = AsyncMongoClient(
             Config.MONGO_DB_URL,
+            event_listeners=[MongoTimings()],
             maxPoolSize=Config.MONGO_MAX_POOL_SIZE,
             serverSelectionTimeoutMS=5000,
             connectTimeoutMS=5000,

@@ -298,6 +298,7 @@ async def can_restrict_member(message, user_id, chat_id=None):
 
 
 BOT_PERMISSIONS_STRINGS = {
+    "can_manage_video_chats": "permissions.bot_video_required",
     "can_delete_messages": "chat_status.looks_like_haven_t_got_right_delete_messages",
     "can_restrict_members": "permissions.bot_restrict_members_required",
     "can_invite_users": "permissions.bot_invite_users_required",

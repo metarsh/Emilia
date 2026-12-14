@@ -26,7 +26,7 @@ def context_fields(user, chat_title):
     fullname = " ".join(part for part in (first, last) if part)
     mention = mention_html(
         user.id,
-        " ".join(part for part in (user.first_name, user.last_name) if part),
+        " ".join(part for part in (user.first_name, user.last_name) if part) or str(user.id),
         client=user._client,
     )
     return {
@@ -46,7 +46,7 @@ def fill_context_fields(text, values):
 
 def fill_native_context(value, user, chat_title, *, count=None):
     value = formatted_text(value)
-    fullname = " ".join(part for part in (user.first_name, user.last_name) if part)
+    fullname = " ".join(part for part in (user.first_name, user.last_name) if part) or str(user.id)
     values = {
         "id": str(user.id),
         "first": user.first_name or "",

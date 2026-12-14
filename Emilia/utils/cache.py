@@ -13,9 +13,93 @@ from json import JSONDecodeError
 from redis.exceptions import RedisError
 
 from Emilia.config import Config
+from Emilia.utils import performance
 from Emilia.utils.json_codec import decode_json, encode_json
 
 LOGGER = logging.getLogger(__name__)
+
+
+class _Invalidations:
+    """One reserved Pub/Sub socket per Redis client, regardless of cache count."""
+
+    listeners = {}
+
+    def __init__(self, client):
+        self.client = client
+        self.channels = {}
+        self.connected = False
+        self.unavailable = False
+        self.task = asyncio.create_task(self.listen(), name="cache:invalidations")
+
+    @classmethod
+    def attach(cls, cache):
+        client = cache._redis
+        if client not in cls.listeners:
+            cls.listeners[client] = cls(client)
+        listener = cls.listeners[client]
+        listener.channels.setdefault(cache._channel_name, set()).add(cache)
+        cache._coherent = listener.connected
+
+    @classmethod
+    async def detach(cls, cache):
+        listener = cls.listeners[cache._redis]
+        caches = listener.channels[cache._channel_name]
+        caches.remove(cache)
+        cache._coherent = False
+        if not caches:
+            del listener.channels[cache._channel_name]
+        if not listener.channels:
+            del cls.listeners[cache._redis]
+            listener.task.cancel()
+            await asyncio.gather(listener.task, return_exceptions=True)
+
+    def reset(self, connected):
+        self.connected = connected
+        for caches in self.channels.values():
+            for cache in caches:
+                cache._invalidate_all()
+                cache._coherent = connected
+
+    def dispatch(self, message):
+        if message["type"] == "psubscribe":
+            # Redis also acknowledges automatic resubscriptions after reconnect.
+            self.reset(True)
+        elif message["type"] == "pmessage":
+            channel = message["channel"]
+            if isinstance(channel, bytes):
+                channel = channel.decode(errors="replace")
+            for cache in self.channels.get(channel, ()):
+                cache._receive_invalidation(message["data"])
+
+    async def listen(self):
+        delay = 1
+        prefix = Config.CACHE_NAMESPACE.strip(":")
+        pattern = f"cache_inv:{prefix}:*" if prefix else "cache_inv:*"
+        while True:
+            try:
+                async with self.client.pubsub() as pubsub:
+                    await pubsub.psubscribe(pattern)
+                    async with asyncio.timeout(5):
+                        while not self.connected:
+                            if message := await pubsub.get_message(timeout=1):
+                                self.dispatch(message)
+                    if self.unavailable:
+                        LOGGER.info("Redis cache invalidation recovered")
+                    self.unavailable = False
+                    delay = 1
+                    while True:
+                        if message := await pubsub.get_message(timeout=1):
+                            self.dispatch(message)
+            except (RedisError, TimeoutError, OSError) as error:
+                if not self.unavailable:
+                    LOGGER.warning(
+                        "Redis cache invalidation disconnected (%s)", type(error).__name__
+                    )
+                self.unavailable = True
+            finally:
+                self.reset(False)
+            await asyncio.sleep(delay * random.uniform(0.8, 1.2))
+            delay = min(delay * 2, 30)
 
 
 class SimpleCache:
@@ -35,7 +119,6 @@ class SimpleCache:
             raise ValueError("The L1 cache bound must be a positive integer")
         self._default_ttl = default_ttl
         self._redis = redis_client
-        self._listener_task = None
         self._coherent = False
         prefix = Config.CACHE_NAMESPACE.strip(":")
         self._namespace = f"{prefix}:{namespace}" if prefix else namespace
@@ -78,22 +161,16 @@ class SimpleCache:
 
                 self._redis = redis_client
             self._running = True
-            # Every cache shares the application's pool. PubSub reserves its own
-            # connection and polls within the pool's ordinary socket timeout.
-            self._listener_task = asyncio.create_task(
-                self._listen_for_invalidation(), name=f"cache:{self._namespace}"
-            )
+            _Invalidations.attach(self)
 
     async def _ensure_running(self):
         if not self._running:
             await self.start()
 
     async def stop(self):
-        self._running = False
-        if self._listener_task:
-            self._listener_task.cancel()
-            await asyncio.gather(self._listener_task, return_exceptions=True)
-            self._listener_task = None
+        if self._running:
+            self._running = False
+            await _Invalidations.detach(self)
         pending = list(self._inflight.values())
         for task in pending:
             task.cancel()
@@ -125,6 +202,7 @@ class SimpleCache:
         if entry is not None:
             if not self._is_expired(entry):
                 self._l1_cache.move_to_end(key)
+                performance.count(f"cache:{self._namespace}:local")
                 return True, entry["value"]
             del self._l1_cache[key]
         for _ in range(2):
@@ -146,6 +224,7 @@ class SimpleCache:
                 if ttl > 0:
                     if self._coherent:
                         self._store_l1(key, value, started + min(ttl, self._default_ttl))
+                    performance.count(f"cache:{self._namespace}:redis")
                     return True, value
             return False, None
         return False, None
@@ -186,6 +265,16 @@ class SimpleCache:
             self._invalidate(key)
             await self._delete_redis(key)
 
+    async def invalidate_after_write(self, key):
+        """An authoritative database mutation has already committed."""
+        try:
+            await self.delete(key)
+        except (RedisError, TimeoutError, OSError) as error:
+            self._invalidate(str(key))
+            LOGGER.warning(
+                "Cache invalidation unavailable for %s (%s)", self._namespace, type(error).__name__
+            )
+
     async def _delete_redis(self, key):
         pipe = self._redis.pipeline(transaction=True)
         pipe.delete(self._rkey(key))
@@ -209,47 +298,9 @@ class SimpleCache:
         )
         self._invalidate_all()
 
-    async def _listen_for_invalidation(self):
-        delay = 1.0
-        unavailable = False
-        while self._running:
-            try:
-                async with self._redis.pubsub() as pubsub:
-                    await pubsub.subscribe(self._channel_name)
-                    async with asyncio.timeout(5):
-                        while not self._coherent:
-                            await self._read_invalidation(pubsub)
-                    if unavailable:
-                        LOGGER.info("Cache invalidation recovered: %s", self._namespace)
-                    unavailable = False
-                    delay = 1.0
-                    while self._running:
-                        await self._read_invalidation(pubsub)
-            except (RedisError, TimeoutError, OSError):
-                if not unavailable:
-                    LOGGER.warning("Cache invalidation disconnected: %s", self._namespace)
-                unavailable = True
-            except Exception:
-                LOGGER.exception("Cache invalidation stopped: %s", self._namespace)
-                return
-            finally:
-                self._coherent = False
-                self._invalidate_all()
-            await asyncio.sleep(delay * random.uniform(0.8, 1.2))
-            delay = min(delay * 2, 30)
-
-    async def _read_invalidation(self, pubsub):
-        message = await pubsub.get_message(timeout=1.0)
-        if message is None:
-            return
-        if message["type"] == "subscribe":
-            self._invalidate_all()
-            self._coherent = True
-            return
-        if message["type"] != "message":
-            return
+    def _receive_invalidation(self, data):
         try:
-            payload = decode_json(message["data"])
+            payload = decode_json(data)
         except (JSONDecodeError, KeyError, TypeError):
             return
         if not isinstance(payload, dict) or payload.get("i") == self._instance_id:
@@ -267,7 +318,18 @@ class SimpleCache:
 
     async def get_or_load(self, key, loader, ttl=None):
         key = str(key)
-        found, value = await self.lookup(key)
+        try:
+            await self._ensure_running()
+            if _Invalidations.listeners[self._redis].unavailable:
+                found = False
+            else:
+                found, value = await self.lookup(key)
+        except (RedisError, TimeoutError, OSError) as error:
+            self._invalidate_all()
+            LOGGER.debug(
+                "Cache read unavailable for %s (%s)", self._namespace, type(error).__name__
+            )
+            found = False
         if found:
             return value
         task = self._inflight.get(key)
@@ -276,10 +338,21 @@ class SimpleCache:
                 return await loader()
 
             async def load():
+                performance.count(f"cache:{self._namespace}:loader")
                 result = await loader()
                 async with self._mutation_lock(key):
                     if self._coherent and key not in self._invalidated:
-                        await self._set(key, result, ttl)
+                        try:
+                            await self._set(key, result, ttl)
+                        except (RedisError, TimeoutError, OSError) as error:
+                            # The authoritative read succeeded. A failed cache fill must not lose it.
+                            self._invalidate(key)
+                            LOGGER.debug(
+                                "Cache fill unavailable for %s (%s)",
+                                self._namespace,
+                                type(error).__name__,
+                            )
+                            return result
                         if key in self._invalidated:
                             # An event received during the Redis write means
                             # the loader raced a database mutation elsewhere.

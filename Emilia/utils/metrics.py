@@ -9,10 +9,14 @@ from threading import Lock
 from redis.exceptions import RedisError
 
 from Emilia.application import redis_client
+from Emilia.utils import performance
 
 PROCESS_START = time.time()
 
 _PREFIX = "metrics"
+# The old cmd keys mix passive listeners and button taps with real commands.
+_COMMAND = "metrics:v2:cmd"
+_PERF = "metrics:v2:perf"
 # Keep daily buckets ~40 days so weekly/monthly rollups always have data.
 _DAY_TTL = 40 * 86400
 
@@ -85,23 +89,32 @@ def take_request_percentiles():
     return results
 
 
-async def flush_metrics() -> None:
+async def flush_metrics(*, include_performance=True) -> None:
     global _pending_commands, _pending_total, _dropped_commands, _last_failure
     with _log_lock:
         logs = _log_counts.copy()
         _log_counts.clear()
-    if not _pending_total and not logs:
+    observations = performance.snapshot() if include_performance else {}
+    if not _pending_total and not logs and not observations:
         return
     pending, total, overflow = _pending_commands, _pending_total, _dropped_commands
     _pending_commands, _pending_total, _dropped_commands = Counter(), 0, 0
     pipe = redis_client.pipeline(transaction=True)
+    days = {}
+    for (ordinal, field), amount in observations.items():
+        if ordinal not in days:
+            date = datetime.fromtimestamp(ordinal * 86400, UTC)
+            days[ordinal] = f"{_PERF}:{date:%Y%m%d}"
+        pipe.hincrby(days[ordinal], field, amount)
+    for key in days.values():
+        pipe.expire(key, _DAY_TTL)
     if total:
-        pipe.incrby(f"{_PREFIX}:cmd:total", total)
+        pipe.incrby(f"{_COMMAND}:total", total)
     for (day, command), count in pending.items():
-        pipe.hincrby(f"{_PREFIX}:cmd:count", command, count)
-        pipe.hincrby(f"{_PREFIX}:cmd:day:{day}", command, count)
+        pipe.hincrby(f"{_COMMAND}:count", command, count)
+        pipe.hincrby(f"{_COMMAND}:day:{day}", command, count)
     for day in {day for day, _ in pending}:
-        pipe.expire(f"{_PREFIX}:cmd:day:{day}", _DAY_TTL)
+        pipe.expire(f"{_COMMAND}:day:{day}", _DAY_TTL)
     for (day, level), count in logs.items():
         pipe.incrby(f"{_PREFIX}:log:{level}", count)
         pipe.hincrby(f"{_PREFIX}:log:day:{day}", level, count)
@@ -125,18 +138,26 @@ async def flush_metrics() -> None:
 
 
 async def flush_metrics_loop():
+    next_report = time.monotonic() + 60
     while True:
         await asyncio.sleep(1)
-        await flush_metrics()
+        due = time.monotonic() >= next_report
+        await flush_metrics(include_performance=due)
+        if due:
+            next_report = time.monotonic() + 60
+
+
+async def daily_performance():
+    return await redis_client.hgetall(f"{_PERF}:{_today_key()}")
 
 
 async def total_commands() -> int:
-    value = await redis_client.get(f"{_PREFIX}:cmd:total")
+    value = await redis_client.get(f"{_COMMAND}:total")
     return int(value) if value else 0
 
 
 async def top_commands(limit: int = 10) -> list[tuple[str, int]]:
-    data = await redis_client.hgetall(f"{_PREFIX}:cmd:count")
+    data = await redis_client.hgetall(f"{_COMMAND}:count")
     items = sorted(((key, int(value)) for key, value in data.items()), key=lambda item: -item[1])
     return items[:limit]
 
@@ -144,7 +165,7 @@ async def top_commands(limit: int = 10) -> list[tuple[str, int]]:
 async def commands_in_days(n: int) -> int:
     pipe = redis_client.pipeline(transaction=False)
     for day in _day_keys(n):
-        pipe.hvals(f"{_PREFIX}:cmd:day:{day}")
+        pipe.hvals(f"{_COMMAND}:day:{day}")
     return sum(sum(int(value) for value in values) for values in await pipe.execute())
 
 

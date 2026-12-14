@@ -10,7 +10,7 @@ import psutil
 import pyrogram
 
 from Emilia.application import LOGGER, db, redis_client
-from Emilia.utils import metrics
+from Emilia.utils import metrics, performance
 from Emilia.utils.admins import get_time
 from Emilia.utils.executors import run_in_thread
 from Emilia.utils.process import run_process
@@ -258,12 +258,13 @@ async def _system():
 
 
 async def _usage():
-    total, today, week, month, top = await asyncio.gather(
+    total, today, week, month, top, perf = await asyncio.gather(
         metrics.total_commands(),
         metrics.commands_in_days(1),
         metrics.commands_in_days(7),
         metrics.commands_in_days(30),
         metrics.top_commands(5),
+        metrics.daily_performance(),
     )
     rows = [
         ("Since tracking began", number(total)),
@@ -273,22 +274,43 @@ async def _usage():
     ]
     sections = [
         StatsSection(
-            "Command and callback activity",
+            "Command activity",
             rows,
-            "Handling attempts, including denials and callbacks. UTC date buckets.",
+            "Command attempts since the counter reset. UTC dates.",
         )
     ]
     if top:
-        labels = {
-            "callback_query": "Button taps",
-            "inline_query": "Inline searches",
-            "stats|devstats": "/stats and /devstats",
-        }
         sections.append(
             StatsSection(
-                "Most used actions",
-                [(labels.get(name, name), number(count)) for name, count in top],
+                "Most used commands",
+                [(name, number(count)) for name, count in top],
                 "",
+            )
+        )
+    actions = [
+        ("Button taps", number(int(perf.get("interaction:callback_query", 0)))),
+        ("Inline searches", number(int(perf.get("interaction:inline_query", 0)))),
+        (
+            "Listener runs",
+            number(sum(int(v) for k, v in perf.items() if k.startswith("listener:"))),
+        ),
+    ]
+    sections.append(StatsSection("Other activity today", actions, "UTC · refreshed each minute"))
+    latency = []
+    names = {
+        k.removeprefix("reply_ms:").rsplit(":", 1)[0] for k in perf if k.startswith("reply_ms:")
+    }
+    for name in sorted(names):
+        sample = performance.percentiles(perf, f"reply_ms:{name}")
+        if sample:
+            latency.append((name, *(str(sample[k]) for k in ("n", "p50", "p95", "p99"))))
+    if latency:
+        sections.append(
+            StatsSection(
+                "First reply today",
+                sorted(latency, key=lambda row: -int(row[1]))[:10],
+                "Busiest commands - upper bounds in ms, UTC",
+                headers=("Command", "N", "p50", "p95", "p99"),
             )
         )
     return sections

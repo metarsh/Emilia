@@ -18,6 +18,7 @@ from Emilia.services.chat_lifecycle import (
     reconcile_membership,
     record_destination_failure,
 )
+from Emilia.services.outbound import automatic_send
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.get_user import mention_html
 
@@ -84,7 +85,15 @@ async def check_birthdays():
                         state = await delivery_state(pgram, chat_id)
                     if allows_delivery(state, b.get("chat_departures", {}).get(str(chat_id), 0)):
                         if await _claim_delivery(today, user_id, chat_id):
-                            await pgram.send_message(chat_id, text, parse_mode=ParseMode.HTML)
+                            await automatic_send(
+                                pgram,
+                                chat_id,
+                                "birthday",
+                                pgram.send_message,
+                                chat_id,
+                                text,
+                                parse_mode=ParseMode.HTML,
+                            )
                 except (RPCError, OSError) as error:
                     if not await record_destination_failure(pgram, chat_id, error):
                         LOGGER.warning("Birthday delivery failed in chat %s: %s", chat_id, error)
@@ -92,7 +101,7 @@ async def check_birthdays():
         # If no chats, send PM
         if not chats and await _claim_delivery(today, user_id, user_id):
             try:
-                await pgram.send_message(user_id, wish)
+                await automatic_send(pgram, user_id, "birthday", pgram.send_message, user_id, wish)
             except (RPCError, OSError) as e:
                 LOGGER.error(f"Failed to send birthday PM to {user_id}: {e}")
 

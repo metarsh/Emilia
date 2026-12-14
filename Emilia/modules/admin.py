@@ -14,6 +14,7 @@ from pyrogram.enums import (
 from pyrogram.errors import (
     ChatAdminRequired,
     MessageDeleteForbidden,
+    RightForbidden,
     RPCError,
     UserAdminInvalid,
 )
@@ -80,39 +81,17 @@ DEMOTE_RIGHTS = ChatPrivileges(
 @anonadmin_checker
 @log_to_channel
 async def promote(client, promt):
-    chat_id = effective_chat_id(promt)
-    users, title = await get_user_reason(promt)
-    if not users:
-        return await promt.reply_text(tr("errors.user_not_found"))
-    elif await is_user_admin(promt, chat_id=chat_id, user_id=users.id, silent=True):
-        return await promt.reply_text(tr("permissions.cannot_target_admin"))
-    elif not await check_user(
-        promt, chat_id=chat_id, user_id=actor_id(promt), privileges="can_promote_members"
-    ):
-        return
-    new_rights = ChatPrivileges(
-        can_invite_users=True,
-        can_change_info=True,
-        can_restrict_members=False,
-        can_delete_messages=True,
-        can_pin_messages=True,
-    )
-
-    await client.promote_chat_member(chat_id, users.id, privileges=new_rights)
-    await client.set_administrator_title(
-        chat_id, users.id, _clamp_title(title) if title else "Admin"
-    )
-    await _invalidate_admin_caches(chat_id, users.id, client=client)
-    await _adminlist_cache.delete(f"list:{bot_id(client)}:{chat_id}")
-    await update_admin_cache(chat_id, users.id, True, client=client)
-    await promt.reply_text(tr("admin.promoted_successfully", user_name=users.first_name))
-    return "PROMOTE", users.id, users.first_name
+    return await _promote(client, promt, full=False)
 
 
 @command("fullpromote", chat_scope="group", allow_connected=True)
 @anonadmin_checker
 @log_to_channel
 async def fpromote(client, promt):
+    return await _promote(client, promt, full=True)
+
+
+async def _promote(client, promt, *, full):
     chat_id = effective_chat_id(promt)
     users, title = await get_user_reason(promt)
     if not users:
@@ -123,26 +102,34 @@ async def fpromote(client, promt):
         promt, chat_id=chat_id, user_id=actor_id(promt), privileges="can_promote_members"
     ):
         return
-    new_rights = ChatPrivileges(
-        can_promote_members=True,
-        can_invite_users=True,
-        can_change_info=True,
-        can_restrict_members=True,
-        can_delete_messages=True,
-        can_pin_messages=True,
-        can_manage_video_chats=True,
-    )
-    await client.promote_chat_member(chat_id, users.id, privileges=new_rights)
-    await client.set_administrator_title(
-        chat_id, users.id, _clamp_title(title) if title else "Admin"
-    )
+    rights = ["can_invite_users", "can_change_info", "can_delete_messages", "can_pin_messages"]
+    if full:
+        rights.extend(["can_promote_members", "can_restrict_members", "can_manage_video_chats"])
+    required = list(dict.fromkeys(["can_promote_members", *rights]))
+    if not await bot_has_permission(promt, chat_id=chat_id, privileges=required, fresh=True):
+        return
+    try:
+        await client.promote_chat_member(
+            chat_id, users.id, privileges=ChatPrivileges(**dict.fromkeys(rights, True))
+        )
+    except (ChatAdminRequired, RightForbidden):
+        return await promt.reply_text(tr("admin.promotion_denied"))
     await _invalidate_admin_caches(chat_id, users.id, client=client)
     await _adminlist_cache.delete(f"list:{bot_id(client)}:{chat_id}")
     await update_admin_cache(chat_id, users.id, True, client=client)
-    await promt.reply_text(
-        tr("admin.promoted_full_rights_successfully", user_name=users.first_name)
-    )
-    return "FULL_PROMOTE", users.id, users.first_name
+    key = "admin.promoted_full_rights_successfully" if full else "admin.promoted_successfully"
+    result = tr(key, user_name=users.first_name)
+    try:
+        await client.set_administrator_title(
+            chat_id, users.id, _clamp_title(title) if title else "Admin"
+        )
+    except RPCError as error:
+        detail = telegram_error_text(error)
+        if not detail and not isinstance(error, RightForbidden):
+            raise
+        result += "\n" + tr("admin.title_failed", reason=detail or tr("admin.promotion_denied"))
+    await promt.reply_text(result)
+    return ("FULL_PROMOTE" if full else "PROMOTE"), users.id, users.first_name
 
 
 @command("admincache", chat_scope="group", allow_connected=True)

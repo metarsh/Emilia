@@ -70,7 +70,8 @@ services:
     environment:
       REDISCLI_AUTH: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", 'test "$$(redis-cli --raw ping)" = PONG']
+      start_period: 30s
       interval: 10s
       timeout: 3s
       retries: 5

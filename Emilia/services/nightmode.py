@@ -24,6 +24,7 @@ from Emilia.database.nightmode import (
 from Emilia.locales import tr
 from Emilia.services.chat_lifecycle import allows_delivery, chat_lock, read_state
 from Emilia.services.chat_permissions import chat_permissions_claim, group_lock_active
+from Emilia.services.outbound import automatic_send
 from Emilia.utils.chat_status import member_has_permission
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.errors import report_error
@@ -102,7 +103,9 @@ async def nightmode_membership_changed(client, chat_id, present, can_restrict):
 
 async def _notify(client, chat_id, key):
     try:
-        await client.send_message(chat_id, text=tr(key))
+        await automatic_send(
+            client, chat_id, "nightmode", client.send_message, chat_id, text=tr(key)
+        )
     except (*MUTED_CHAT_ERRORS, ChannelPrivate, UserNotParticipant):
         return
     except (RPCError, OSError) as error:

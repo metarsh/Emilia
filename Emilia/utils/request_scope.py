@@ -20,6 +20,7 @@ class RequestScope:
     memberships: dict = field(default_factory=dict)
     rpc_count: int = 0
     rpc_seconds: float = 0
+    listener_command: str | None = None
     first_reply_ms: int | None = None
     callback_ack_ms: int | None = None
 
@@ -42,6 +43,12 @@ class RequestScope:
 
 
 REQUEST_SCOPE: ContextVar[RequestScope | None] = ContextVar("request_scope", default=None)
+
+
+def mark_listener_command(name):
+    scope = current_request()
+    if scope:
+        scope.listener_command = name
 
 
 def current_request():

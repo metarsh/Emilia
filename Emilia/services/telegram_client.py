@@ -14,6 +14,13 @@ _MEMBERSHIP_MUTATIONS = {
 
 
 class EmiliaClient(Client):
+    draining = False
+
+    async def handle_updates(self, updates):
+        if self.draining:
+            return
+        return await super().handle_updates(updates)
+
     async def invoke(self, query, *args, **kwargs):
         scope = current_request()
         if scope is None:

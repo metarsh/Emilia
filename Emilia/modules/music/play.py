@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from ntgcalls import BaseRTCException, ConnectionNotFound
 from pyrogram import Client, filters
-from pyrogram.enums import ButtonStyle, ChatMemberStatus, ParseMode
+from pyrogram.enums import ButtonStyle, ParseMode
 from pyrogram.errors import (
     ChannelPrivate,
     ChatAdminRequired,
@@ -91,8 +91,10 @@ from Emilia.modules.music.utils.store import (
     update_queue_track,
 )
 from Emilia.services.assistant_membership import (
+    AssistantUnavailable,
     _assistant_me,
     _ensure_assistant_in_chat,
+    prepare_assistant,
 )
 from Emilia.services.assistant_membership import (
     forget_assistant_membership as forget_assistant_membership,
@@ -354,9 +356,9 @@ async def _safe_play(chat_id, stream):
             "[Music] Assistant not joined in %s during play; re-joining and retrying", chat_id
         )
         await forget_assistant_membership(chat_id)
-        ok, _ = await _ensure_assistant_in_chat(chat_id)
+        ok, reason = await _ensure_assistant_in_chat(chat_id)
         if not ok:
-            raise
+            raise AssistantUnavailable(reason) from None
         await music_runtime.voice().play(chat_id, stream, config=config)
     expected = set()
     if stream.microphone is not None:
@@ -464,7 +466,14 @@ async def prefetch_next(chat_id):
 
 
 async def _start_playback(
-    chat_id, track_info, mention, menu_message=None, reply_message=None, user_id=None
+    chat_id,
+    track_info,
+    mention,
+    menu_message=None,
+    reply_message=None,
+    user_id=None,
+    *,
+    assistant_task=None,
 ):
     now = await get_now_playing(chat_id)
     in_call = await _is_in_call(chat_id)
@@ -523,13 +532,16 @@ async def _start_playback(
     else:
         sent = await pgram.send_message(chat_id, text=cap, reply_markup=markup)
 
-    ok, err = await _ensure_assistant_in_chat(chat_id)
+    ok, err = await asyncio.shield(assistant_task or prepare_assistant(chat_id))
     if not ok:
         await _edit_sent(sent, err)
         return
 
     try:
         await _safe_play(chat_id, _make_stream(track_info))
+    except AssistantUnavailable as error:
+        await _edit_sent(sent, str(error))
+        return
     except (ChannelPrivate, UserNotParticipant):
         await _edit_sent(sent, tr("music.please_add_music_assistant_group_can_join_voice"))
         return
@@ -743,6 +755,7 @@ async def menu_choose_cb(client, query):
     cand = menu["candidates"][menu["index"]]
     try:
         await query.message.delete()
+        assistant_task = prepare_assistant(query.message.chat.id)
         track_info = await resolve_audio(cand, menu["is_video"])
     except ValueError as ve:
         return await query.message.reply_text(tr("admin.dare_dare", dare=ve))
@@ -759,6 +772,7 @@ async def menu_choose_cb(client, query):
         track_info,
         query.from_user.mention,
         menu_message=query.message,
+        assistant_task=assistant_task,
         user_id=query.from_user.id,
     )
 
@@ -953,6 +967,9 @@ async def _handle_skip(chat_id):
     except (ConnectionNotFound, GroupCallInvalid, GroupcallForbidden):
         await set_now_playing(chat_id, None)
         return None, tr("music.voice_chat_is_unavailable_start_it_manually")
+    except AssistantUnavailable as error:
+        await set_now_playing(chat_id, None)
+        return None, str(error)
     except (ChannelPrivate, UserNotParticipant):
         await set_now_playing(chat_id, None)
         return None, tr("music.music_assistant_not_group_please_add_invite_assistant")
@@ -1078,7 +1095,6 @@ async def play_command(client: Client, message: Message):
         return
 
     music_runtime.require_ready()
-    spawn(_ensure_assistant_in_chat(message.chat.id), name=f"assistant_join:{message.chat.id}")
 
     parts = text.split()
     command = parts[0].lower()
@@ -1100,6 +1116,7 @@ async def play_command(client: Client, message: Message):
                 extension = "mp4" if message.reply_to_message.video else "m4a"
                 safe_name = os.path.join(Config.TEMP_DOWNLOAD_DIRECTORY, f"{track_id}.{extension}")
                 try:
+                    assistant_task = prepare_assistant(message.chat.id)
                     file_path = await download_telegram_media(
                         client, message.reply_to_message, safe_name
                     )
@@ -1144,7 +1161,14 @@ async def play_command(client: Client, message: Message):
 
     if track_info:
         track_info["user_id"] = user_id
-        await _start_playback(chat_id, track_info, mention, reply_message=message, user_id=user_id)
+        await _start_playback(
+            chat_id,
+            track_info,
+            mention,
+            reply_message=message,
+            assistant_task=assistant_task,
+            user_id=user_id,
+        )
         return
 
     # Detect playlist URLs
@@ -1193,6 +1217,7 @@ async def play_command(client: Client, message: Message):
                             limit_note=limit_note,
                         )
                     )
+                    assistant_task = prepare_assistant(chat_id)
                     resolved = await fetch_and_download(first["webpage_url"], is_video)
                     if resolved:
                         first["file_path"] = (
@@ -1200,7 +1225,12 @@ async def play_command(client: Client, message: Message):
                         )
                         first["user_id"] = user_id
                         await _start_playback(
-                            chat_id, first, mention, reply_message=message, user_id=user_id
+                            chat_id,
+                            first,
+                            mention,
+                            reply_message=message,
+                            assistant_task=assistant_task,
+                            user_id=user_id,
                         )
                     return
         except Exception as e:
@@ -1212,6 +1242,7 @@ async def play_command(client: Client, message: Message):
         await _show_menu(message, query, is_video)
     else:
         try:
+            assistant_task = prepare_assistant(chat_id)
             track_info = await fetch_and_download(query, is_video)
         except ValueError:
             return await message.reply_text(tr("findanime.no_results_found"))
@@ -1223,7 +1254,14 @@ async def play_command(client: Client, message: Message):
                 else tr("music.i_couldn_t_load_that_track_please")
             )
 
-        await _start_playback(chat_id, track_info, mention, reply_message=message, user_id=user_id)
+        await _start_playback(
+            chat_id,
+            track_info,
+            mention,
+            reply_message=message,
+            assistant_task=assistant_task,
+            user_id=user_id,
+        )
 
 
 @command("now", chat_scope="group")
@@ -1423,6 +1461,7 @@ async def playlist_cmd(client: Client, message: Message):
             await add_many_to_queue(message.chat.id, rest)
         await msg.edit_text(tr("music.added_tracks_from_playlist_queue", tracks=len(tracks)))
         try:
+            assistant_task = prepare_assistant(message.chat.id)
             first = await fetch_and_download(first["webpage_url"], False)
         except Exception as e:
             await report_error("music.playlist_cmd", e, chat_id=message.chat.id)
@@ -1430,7 +1469,12 @@ async def playlist_cmd(client: Client, message: Message):
         user_id, mention = message_actor(message)
         first["user_id"] = user_id
         await _start_playback(
-            message.chat.id, first, mention, reply_message=message, user_id=user_id
+            message.chat.id,
+            first,
+            mention,
+            reply_message=message,
+            assistant_task=assistant_task,
+            user_id=user_id,
         )
     else:
         await add_many_to_queue(message.chat.id, tracks)
@@ -1515,15 +1559,15 @@ async def autoplay_cmd_msg(client: Client, message: Message):
 
 @Client.on_chat_member_updated(filters.group, group=800)
 async def _on_assistant_member_update(client: Client, update):
+    if not music_runtime.ready:
+        return
     try:
         me = await _assistant_me()
         user = getattr(update.old_chat_member, "user", None) or getattr(
             update.new_chat_member, "user", None
         )
         if user and user.id == me.id:
-            new_status = getattr(update.new_chat_member, "status", None)
-            if new_status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
-                await forget_assistant_membership(update.chat.id)
+            await forget_assistant_membership(update.chat.id)
     except (RPCError, RedisError, OSError) as e:
         LOGGER.debug(
             "[Music] Assistant member update handler error for %s: %s",

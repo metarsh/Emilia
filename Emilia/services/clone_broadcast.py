@@ -14,8 +14,8 @@ from pyrogram.errors import (
 from Emilia.application import db
 from Emilia.locales import tr
 from Emilia.services.clones import get_clone_info_by_bot_id
+from Emilia.services.outbound import OutboundBusy, delivery_slot
 from Emilia.utils.client_context import bot_id
-from Emilia.utils.tg_safe import flood_safe
 
 LOGGER = logging.getLogger(__name__)
 _RECIPIENTS = {
@@ -65,11 +65,12 @@ async def run_broadcast(client, job):
         ]
         for doc in docs:
             peer = doc[field]
-            await job.save(**{target: {**progress, "inflight": peer}})
             outcome = "sent"
             try:
-                await flood_safe(lambda peer=peer: source.copy(peer))
-            except FloodWait:
+                async with delivery_slot(key, peer, "broadcast", max_wait=1):
+                    await job.save(**{target: {**progress, "inflight": peer}})
+                    await source.copy(peer)
+            except (OutboundBusy, FloodWait):
                 await job.save(**{target: progress})
                 raise
             except gone:

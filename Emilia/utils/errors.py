@@ -41,7 +41,7 @@ _TELEGRAM_ERRORS = {
 def telegram_error_text(error: BaseException) -> str | None:
     if isinstance(error, errors.FloodWait):
         return tr("errors.telegram_rate_limited", seconds=error.value)
-    key = _TELEGRAM_ERRORS.get(type(error))
+    key = next((key for cls, key in _TELEGRAM_ERRORS.items() if isinstance(error, cls)), None)
     return tr(key) if key else None
 
 

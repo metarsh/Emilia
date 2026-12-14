@@ -9,6 +9,7 @@ from Emilia.database.welcome import (
     GetGoobye,
     GetGoodbyemessageOnOff,
 )
+from Emilia.services.outbound import automatic_send
 from Emilia.utils.button_gen import button_markdown_parser
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.decorators import leavemute
@@ -52,7 +53,11 @@ async def goodbye_member(client: Client, message: ChatMemberUpdated):
         if len(buttons) > 0:
             reply_markup = InlineKeyboardMarkup(buttons)
 
-        await SendWelcomeMessage(
+        await automatic_send(
+            client,
+            chat_id,
+            "goodbye",
+            SendWelcomeMessage,
             client,
             message,
             user,
@@ -65,8 +70,12 @@ async def goodbye_member(client: Client, message: ChatMemberUpdated):
         # If Goodbye has No any messages set
         Text = await DefaultWelcomeFillings(message, DEFAUT_GOODBYE, user)
         reply_markup = None
-        await client.send_message(
-            chat_id=chat_id,
+        await automatic_send(
+            client,
+            chat_id,
+            "goodbye",
+            client.send_message,
+            chat_id,
             text=Text,
             reply_markup=reply_markup,
         )

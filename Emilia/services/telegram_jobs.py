@@ -9,6 +9,7 @@ from pyrogram.errors import FloodWait
 
 from Emilia.application import db
 from Emilia.database.common import atomic_find_one_and_update
+from Emilia.services.outbound import OutboundBusy
 from Emilia.utils.client_context import bot_id
 
 LOGGER = logging.getLogger(__name__)
@@ -75,7 +76,7 @@ async def _run_slice(client, runners):
         if doc["deadline"] > now:
             async with asyncio.timeout(_SLICE):
                 completed = await run(client, lease)
-    except FloodWait as error:
+    except (OutboundBusy, FloodWait) as error:
         ready = _now() + timedelta(seconds=max(1, error.value))
         await lease.save(ready_at=min(ready, doc["deadline"]))
         return

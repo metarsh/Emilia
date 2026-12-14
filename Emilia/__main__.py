@@ -3,12 +3,15 @@ import importlib
 import inspect
 import logging
 import os
+import signal
 import sys
 import time
 from pathlib import Path
 
-from pymongo.errors import PyMongoError
-from redis.exceptions import RedisError
+from pymongo.errors import ConnectionFailure, PyMongoError
+from redis.exceptions import AuthenticationError, AuthorizationError, RedisError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from Emilia.config import Config
 from Emilia.services.plugins import plugin_config
@@ -28,19 +31,55 @@ def import_modules() -> None:
     LOGGER.info("Loaded %d handler modules and %d help pages", len(modules), len(HELP_PAGES))
 
 
+async def _ping_storage(db, redis_client):
+    # Settle both probes before retrying or closing either pool.
+    results = await asyncio.gather(db.command("ping"), redis_client.ping(), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
+async def _wait_for_storage(db, redis_client, *, timeout=90):
+    from Emilia.application import LOGGER
+
+    delay = 1
+    waiting = False
+    async with asyncio.timeout(timeout):
+        while True:
+            try:
+                await asyncio.wait_for(_ping_storage(db, redis_client), timeout=10)
+            except (AuthenticationError, AuthorizationError):
+                raise
+            except (
+                ConnectionFailure,
+                RedisConnectionError,
+                RedisTimeoutError,
+                TimeoutError,
+                OSError,
+            ) as error:
+                if not waiting:
+                    LOGGER.warning("Waiting for storage at startup (%s)", type(error).__name__)
+                    waiting = True
+                await asyncio.sleep(delay)
+                delay = min(8, delay * 2)
+            else:
+                if waiting:
+                    LOGGER.info("MongoDB and Redis are ready")
+                return
+
+
 async def heartbeat() -> None:
     from Emilia.application import LOGGER, db, pgram, redis_client
     from Emilia.modules.music.core.call import music_runtime
     from Emilia.services.clone_runtime import clone_manager
     from Emilia.utils.metrics import take_request_percentiles
 
+    unavailable = False
     while True:
         started = time.monotonic()
         healthy = False
         try:
-            await asyncio.wait_for(
-                asyncio.gather(db.command("ping"), redis_client.ping()), timeout=10
-            )
+            await asyncio.wait_for(_ping_storage(db, redis_client), timeout=10)
             healthy = bool(pgram.is_connected)
             LOGGER.info(
                 "heartbeat",
@@ -58,18 +97,23 @@ async def heartbeat() -> None:
                     }
                 },
             )
-        except (PyMongoError, RedisError, TimeoutError):
-            LOGGER.exception("Service health check failed")
+        except (PyMongoError, RedisError, TimeoutError, OSError):
+            if not unavailable:
+                LOGGER.exception("Service health check failed")
+        if unavailable and healthy:
+            LOGGER.info("Service health recovered")
+        unavailable = not healthy
         if healthy:
             HEARTBEAT_FILE.touch()
         else:
             HEARTBEAT_FILE.unlink(missing_ok=True)
-        await asyncio.sleep(60)
+        await asyncio.sleep(60 if healthy else 5)
 
 
 async def _shutdown(runtime) -> None:
     from Emilia.application import LOGGER, shutdown_logging
     from Emilia.services.client_lifecycle import stop_client
+    from Emilia.services.telegram_client import EmiliaClient
     from Emilia.utils import tasks
     from Emilia.utils.cache import SimpleCache
 
@@ -81,12 +125,17 @@ async def _shutdown(runtime) -> None:
         except Exception:
             LOGGER.exception("Shutdown failed: %s", name)
 
+    EmiliaClient.draining = True
+    await run_step("heartbeat", lambda: HEARTBEAT_FILE.unlink(missing_ok=True))
     await run_step("scheduler", runtime.scheduler.aclose)
     await run_step("background tasks", tasks.shutdown_background_tasks)
     from Emilia.utils.metrics import flush_metrics
 
-    await run_step("command metrics", lambda: asyncio.wait_for(flush_metrics(), 3))
+    if _error_channel_handler is not None:
+        await run_step("command metrics", lambda: asyncio.wait_for(flush_metrics(), 3))
     for name in ("Emilia.modules.clone", "Emilia.modules.chatbot"):
+        if name == "Emilia.modules.clone" and _error_channel_handler is None:
+            continue
         module = sys.modules.get(name)
         if module:
             action = getattr(module, "shutdown_all_clones", None) or getattr(
@@ -104,7 +153,7 @@ async def _shutdown(runtime) -> None:
         await run_step("error channel", _error_channel_handler.aclose)
     await run_step("main bot", lambda: stop_client(runtime.pgram))
     users = sys.modules.get("Emilia.database.users")
-    if users:
+    if users and users.WRITE_BUFFER.running:
         await run_step("write buffer", users.WRITE_BUFFER.stop)
     for cache in tuple(SimpleCache._instances):
         await run_step("cache", cache.stop)
@@ -115,7 +164,6 @@ async def _shutdown(runtime) -> None:
     await run_step("executors", executors.shutdown_executors)
     await run_step("redis", runtime.redis_client.aclose)
     await run_step("mongo", runtime.mongo.close)
-    await run_step("heartbeat", lambda: HEARTBEAT_FILE.unlink(missing_ok=True))
     LOGGER.info("Services stopped")
     await run_step("logging", shutdown_logging)
 
@@ -124,10 +172,29 @@ async def main() -> None:
     global _error_channel_handler
     from pyrogram import idle
 
+    from Emilia.services.telegram_client import EmiliaClient
+
     HEARTBEAT_FILE.unlink(missing_ok=True)
     from Emilia.application import LOGGER, get_runtime, start_logging
 
     runtime = get_runtime()
+    EmiliaClient.draining = False
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    stopping = False
+
+    def request_stop():
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            EmiliaClient.draining = True
+            LOGGER.info("Stop requested, draining Telegram updates")
+            task.cancel()
+
+    # Handle container stops even during readiness checks, before Pyrogram idle.
+    if os.name == "posix":
+        loop.add_signal_handler(signal.SIGTERM, request_stop)
+        loop.add_signal_handler(signal.SIGINT, request_stop)
     db, pgram, redis_client, scheduler = (
         runtime.db,
         runtime.pgram,
@@ -136,7 +203,7 @@ async def main() -> None:
     )
     try:
         start_logging()
-        await asyncio.wait_for(asyncio.gather(db.command("ping"), redis_client.ping()), timeout=15)
+        await _wait_for_storage(db, redis_client)
         from Emilia.database.indexes import ensure_indexes
 
         await ensure_indexes(db)
@@ -148,6 +215,8 @@ async def main() -> None:
         from Emilia.utils.tasks import spawn
 
         import_modules()
+        # Imports and index builds may take long enough for a dependency to restart.
+        await _wait_for_storage(db, redis_client, timeout=15)
         await WRITE_BUFFER.start()
         from Emilia.utils.errors import ErrorChannelHandler
         from Emilia.utils.metrics import flush_metrics_loop
@@ -181,15 +250,25 @@ async def main() -> None:
         spawn(database_recovery_loop(), name="database_recovery")
         spawn(telegram_jobs_loop(pgram), name="telegram_jobs")
         spawn(heartbeat(), name="heartbeat")
-        from Emilia.modules.backup import send
-
-        spawn(send(), name="startup_backup")
         LOGGER.info("%s is online", Config.BOT_NAME)
-        await idle()
+        if os.name == "posix":
+            await asyncio.Event().wait()
+        else:
+            await idle()
+    except asyncio.CancelledError:
+        if not stopping:
+            raise
     finally:
+        stopping = True
         from Emilia.utils.tasks import finish_cleanup
 
-        await finish_cleanup(_shutdown(runtime))
+        try:
+            await finish_cleanup(_shutdown(runtime))
+        finally:
+            _error_channel_handler = None
+            if os.name == "posix":
+                loop.remove_signal_handler(signal.SIGTERM)
+                loop.remove_signal_handler(signal.SIGINT)
 
 
 def run() -> None:

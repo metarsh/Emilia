@@ -14,6 +14,26 @@ class FormattedText:
     text: str
     entities: list[MessageEntity] = field(default_factory=list)
 
+    def __post_init__(self):
+        # Kurigram Str slices in UTF-16 units. Regex and splice indices are code points.
+        self.text = str(self.text)
+
+    def valid_entities(self):
+        if not self.entities:
+            return []
+        boundaries = {0}
+        offset = 0
+        for char in self.text:
+            offset += 2 if ord(char) > 0xFFFF else 1
+            boundaries.add(offset)
+        return [
+            entity
+            for entity in self.entities
+            if entity.length > 0
+            and entity.offset in boundaries
+            and entity.offset + entity.length in boundaries
+        ]
+
     def record(self) -> dict:
         entities = []
         for entity in self.entities:

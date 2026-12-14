@@ -40,6 +40,9 @@ async def _handle_message_reaction(client, reaction_update):
         return
 
     chat_id = reaction_update.chat.id
+    # Private dialogs have no membership, locks or federation to enforce.
+    if chat_id >= 0:
+        return
     message_id = reaction_update.message_id
     user = reaction_update.user
     actor_chat = reaction_update.actor_chat
