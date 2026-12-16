@@ -8,8 +8,8 @@ from Emilia.utils.http import get
 LOGGER = logging.getLogger(__name__)
 
 
-async def translate_text(text: str, target: str) -> str:
-    if not text or target.lower() == "en" or len(text) > 5000:
+async def translate_text(text: str, target: str, *, assume_english: bool = True) -> str:
+    if not text or (assume_english and target.lower() == "en") or len(text) > 5000:
         return text
     try:
         response = await get(

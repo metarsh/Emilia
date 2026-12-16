@@ -1,4 +1,5 @@
 +++
+button = "Nightmode"
 title = "Nightmode"
 +++
 
@@ -10,9 +11,9 @@ During that time, members cannot send messages, media, or reactions, or invite u
 
 **Admin commands:**
 
-- `/nightmode`: Open the night mode controls. You need Change group info rights to use them.
+- `/nightmode`: Open the night mode controls. You need permission to restrict members to use them.
 
 **Example:**
 
-- Send this in the group, then choose Enable or Disable:\
+- Send this in the group, then choose Turn on or Turn off:\
   `/nightmode`

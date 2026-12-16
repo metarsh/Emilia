@@ -26,10 +26,11 @@ from redis.exceptions import RedisError
 from Emilia.application import LOGGER
 from Emilia.custom_filter import command
 from Emilia.locales import tr
+from Emilia.ui.personal import personal_reply
 from Emilia.utils.admins import cache_collection, get_user_reason, update_admin_cache
 from Emilia.utils.auth import is_dev
 from Emilia.utils.cache import SimpleCache
-from Emilia.utils.chat_context import effective_chat, effective_chat_id
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES, effective_chat, effective_chat_id
 from Emilia.utils.chat_status import (
     bot_has_permission,
     check_user,
@@ -50,7 +51,7 @@ from Emilia.utils.tg_safe import flood_safe
 
 
 def _is_group(message):
-    return message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    return message.chat.type in GROUP_CHAT_TYPES
 
 
 # Telegram enforces a 16-char max on custom admin titles.
@@ -224,7 +225,7 @@ async def get_admin(client, show):
         mentions += tr("admin.total_bots", bots=len(bots))
         await _adminlist_cache.set(cache_key, mentions, ttl=120)
 
-    await show.reply_text(mentions, parse_mode=ParseMode.HTML)
+    await personal_reply(show, mentions, parse_mode=ParseMode.HTML)
 
 
 @command("setgpic", chat_scope="group", allow_connected=True)

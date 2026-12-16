@@ -9,6 +9,7 @@ from Emilia.custom_filter import callbackquery
 from Emilia.database.rules import get_rules
 from Emilia.locales import tr
 from Emilia.services import captcha
+from Emilia.utils.message_content import text_value
 from Emilia.utils.tasks import finish_cleanup
 
 
@@ -28,7 +29,7 @@ async def ruleCaptchaButton(client, message, chat_id, message_id, *, challenge=N
         ]
     )
     try:
-        rules = await get_rules(chat_id) or tr("captcha.rules_unset")
+        rules = text_value(await get_rules(chat_id) or "") or tr("captcha.rules_unset")
         caption = tr("captcha.rules_prompt")
         if challenge.get("chat_title"):
             key = (

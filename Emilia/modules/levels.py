@@ -5,7 +5,6 @@ import time
 
 from PIL import Image
 from pymongo.errors import PyMongoError
-from pyrogram.enums import ChatType
 from pyrogram.errors import RPCError
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from redis.exceptions import RedisError
@@ -19,6 +18,7 @@ from Emilia.locales import tr
 from Emilia.services.rate_limit import check_limit
 from Emilia.utils.admins import get_time
 from Emilia.utils.cache import SimpleCache
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES
 from Emilia.utils.chat_status import is_user_admin
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker, log_to_channel
@@ -73,7 +73,7 @@ _name_cache = SimpleCache(default_ttl=300, namespace="levels_name")  # per-user 
 
 
 def _is_group(message) -> bool:
-    return message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    return message.chat.type in GROUP_CHAT_TYPES
 
 
 async def _get_level_settings(chat_id):

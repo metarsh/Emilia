@@ -1,0 +1,119 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Group settings</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+/* shared theme */
+html{
+ padding-top:calc(var(--tg-safe-area-inset-top,0px) + var(--tg-content-safe-area-inset-top,0px));
+ padding-bottom:calc(var(--tg-safe-area-inset-bottom,0px) + var(--tg-content-safe-area-inset-bottom,0px));
+ padding-inline:max(calc(var(--tg-safe-area-inset-left,0px) + var(--tg-content-safe-area-inset-left,0px)),calc(var(--tg-safe-area-inset-right,0px) + var(--tg-content-safe-area-inset-right,0px)));
+}
+</style>
+<header>
+<svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h5m4 0h13M5 16h14m4 0h4M5 25h6m4 0h12"/><circle cx="12" cy="7" r="3"/><circle cx="21" cy="16" r="3"/><circle cx="13" cy="25" r="3"/></svg>
+<div><small>Emilia</small><h1>Group settings</h1></div>
+</header>
+<section aria-label="Group settings">
+<label><span>Welcome<small>Say hello when someone joins</small></span><input type="checkbox" role="switch" disabled></label>
+<label><span>Antiflood<small>Stop bursts of messages</small></span><input type="checkbox" role="switch" disabled></label>
+<label><span>CAPTCHA<small>Check newcomers before they chat</small></span><input type="checkbox" role="switch" disabled></label>
+</section>
+<button disabled>Save changes</button><p role="status">Checking your permissions…</p>
+<details>
+<summary>Moderation &amp; limits</summary>
+<div class="stats"></div>
+<div id="limits"></div>
+<p id="feedback" role="status"></p>
+</details>
+<script>
+const app=window.Telegram?.WebApp, inputs=[...document.querySelectorAll('[role=switch]')], save=document.querySelector('button'), statusLine=document.querySelector('p')
+app?.ready()
+app?.expand()
+// Keep short forms in a sheet. Reclaim space on short landscape phone screens.
+if (app?.isVersionAtLeast('8.0') && ['ios','android'].includes(app.platform)
+    && matchMedia('(orientation: landscape) and (max-height: 480px)').matches) {
+  app.onEvent('fullscreenFailed',()=>app?.expand())
+  app.requestFullscreen()
+}
+let base, reload=false
+const mask=()=>inputs.reduce((v,e,i)=>v|(Number(e.checked)<<i),0)
+async function sync(changes){
+  save.disabled=true
+  reload=false
+  save.textContent=changes?"Saving…":"Loading…"
+  inputs.forEach(e=>e.disabled=true)
+  try{
+    const response=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({init:app.initData,...changes})})
+    if(!response.ok)throw Error(response.status===403?'Check your admin rights and mine.':'Reopen settings in Telegram.')
+    const data=await response.json()
+    document.querySelector('h1').textContent=data.title
+    save.textContent="Save changes"
+    base=data.mask
+    if(more.open)refresh()
+    inputs.forEach((e,i)=>{e.checked=!!(base&(1<<i));e.disabled=false})
+    statusLine.textContent=!data.ok?'Settings changed elsewhere. Review the latest values.':changes?'Changes saved.':''
+  }catch(e){
+    statusLine.textContent=e instanceof TypeError?'Connection interrupted. Reload to check the saved settings.':e.message
+    reload=true
+    save.textContent='Reload settings'
+    save.disabled=false
+  }
+}
+inputs.forEach(e=>e.onchange=()=>{
+  const count=inputs.filter((el,i)=>el.checked!==Boolean(base&(1<<i))).length
+  save.disabled=count===0
+  save.textContent=count===1?'Save change':count?'Save '+count+' changes':'Save changes'
+  statusLine.textContent=''
+})
+save.onclick=()=>sync(reload?undefined:{base,draft:mask()})
+if(app?.initData)sync()
+else statusLine.textContent="Open this dashboard from Group settings in Telegram."
+const more=document.querySelector('details'), feedback=document.querySelector('#feedback')
+let busy=false
+async function refresh(change={}){
+  if(busy)return
+  busy=true
+  const limits=document.querySelector('#limits')
+  limits.replaceChildren()
+  feedback.textContent=change.edit?'Saving…':'Checking limits…'
+  try{
+    const res=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({init:app.initData,view:'moderation',...change})})
+    if(!res.ok)throw Error(res.status===409?'Another admin changed the rule. Reopen this section.':res.status===403?'Check your admin rights and mine.':'Reopen this section to retry.')
+    const values=await res.json()
+    const stats=document.querySelector('.stats')
+    stats.replaceChildren()
+    for(const [name,value] of Object.entries(values.stats)){
+      const tile=document.createElement('div'),number=document.createElement('strong')
+      number.textContent=value
+      tile.append(number,name)
+      stats.append(tile)
+    }
+    for(const [key,title,allowed] of [['warnings','Warning limit',values.canWarn],['flood','Messages in a row',values.canFlood&&values.enabled&&!values.timed]]){
+      const row=document.createElement('div'), caption=document.createElement('span')
+      row.className='line'
+      caption.textContent=title
+      row.append(caption)
+      const box=document.createElement('input')
+      box.type='number'
+      box.min=1
+      box.max=50
+      box.setAttribute('aria-label',title)
+      box.value=values[key]
+      box.disabled=!allowed
+      row.append(box)
+      if(allowed){
+        const apply=document.createElement('button')
+        apply.textContent='Save'
+        apply.disabled=true
+        box.oninput=()=>apply.disabled=!box.value||!box.checkValidity()||Number(box.value)===values[key]
+        apply.onclick=()=>refresh({edit:key,previous:values[key],value:Number(box.value)})
+        row.append(apply)
+      }
+      limits.append(row)
+    }
+    feedback.textContent=change.edit?'Limit saved.':!values.enabled?'Turn on Antiflood to change its limit.':values.timed?'Timed Antiflood is active.':'Choose a limit from 1 to 50.'
+  }catch(error){feedback.textContent=error instanceof TypeError?'Connection interrupted. Reopen this section.':error.message}
+  finally{busy=false}
+}
+more.ontoggle=()=>{if(more.open)refresh()}
+</script></html>

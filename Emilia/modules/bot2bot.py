@@ -1,12 +1,15 @@
 from pyrogram import Client, filters
+from pyrogram.errors import RPCError
 from pyrogram.types import CallbackQuery
 
 from Emilia.custom_filter import callbackquery, command
 from Emilia.database.bot2bot import (
+    allowed_command,
     consume_pending_bot_command,
     get_bot2bot_settings,
     set_bot2bot_mode,
     set_bot2bot_skip_review,
+    set_bot_access,
 )
 from Emilia.locales import tr
 from Emilia.utils.bot2bot import execute_approved_bot_command, message_fingerprint
@@ -15,7 +18,7 @@ from Emilia.utils.client_context import bot_id
 from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.menu_guard import CallbackAccess
 
-BOT2BOT_MODES = {"off", "admin", "all"}
+BOT2BOT_MODES = {"off", "admin", "all", "trusted"}
 BOT2BOT_TRUE = {"on", "yes", "true"}
 BOT2BOT_FALSE = {"off", "no", "false"}
 
@@ -108,6 +111,7 @@ async def bot2bot_review(client: Client, callback_query: CallbackQuery):
     if not pending:
         await callback_query.answer(tr("bot2bot.this_review_request_has_expired"), show_alert=True)
         return
+    await callback_query.answer()
     if action == "no":
         await callback_query.message.edit_text(tr("bot2bot.bot_command_rejected"))
         return
@@ -120,6 +124,7 @@ async def bot2bot_review(client: Client, callback_query: CallbackQuery):
         not original
         or not original.from_user
         or original.from_user.id != pending["bot_id"]
+        or not allowed_command(settings, original.from_user.id, pending["command_name"])
         or pending.get("source_hash") != message_fingerprint(original)
     ):
         await callback_query.message.edit_text(tr("bot2bot.bot_command_could_not_be_verified"))
@@ -141,3 +146,28 @@ async def bot2bot_review(client: Client, callback_query: CallbackQuery):
         if executed
         else tr("bot2bot.bot_command_approved_but_no_handler_accepted")
     )
+
+
+@command("botaccess", chat_scope="group")
+async def bot_access(client, message):
+    if not await check_admins(message, privileges="can_change_info"):
+        return
+    args = message.text.split()
+    if len(args) < 3 or len(args) > 22:
+        return await message.reply_text("Try /botaccess @bot ping anime or /botaccess @bot off.")
+    try:
+        target = await client.get_users(int(args[1]) if args[1].isdigit() else args[1])
+    except (RPCError, ValueError):
+        target = None
+    if not target or not getattr(target, "is_bot", False) or target.id == bot_id(client):
+        return await message.reply_text("Choose another bot.")
+    commands = sorted({word.lower().lstrip("/") for word in args[2:]})
+    if commands == ["off"]:
+        commands = []
+    if any(
+        not name.isascii() or not name.replace("_", "").isalnum() or len(name) > 32
+        for name in commands
+    ):
+        return await message.reply_text("Use command names only.")
+    await set_bot_access(message.chat.id, target.id, commands)
+    await message.reply_text("Saved. These permissions apply in /bot2bot trusted mode.")

@@ -3,6 +3,7 @@ import re
 from pyrogram import Client, filters
 
 from Emilia.database.filters import get_filter, get_filters_list
+from Emilia.utils.content_scan import scan_content
 from Emilia.utils.filter_sender import SendFilterMessage
 
 
@@ -37,11 +38,7 @@ async def FilterCheckker(client, message):
 
 
 def _filter_trigger_texts(message):
-    texts = []
-    if message.text:
-        texts.append(message.text)
-    if message.caption:
-        texts.append(message.caption)
+    texts = list(scan_content(message).texts)
     if message.dice:
         dice_emoji = getattr(message.dice, "emoji", None)
         dice_value = getattr(message.dice, "value", None)

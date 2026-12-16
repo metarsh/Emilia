@@ -38,6 +38,8 @@ class Config:
     BOT_USERNAME = ""  # Filled from Telegram after the main bot starts.
 
     # optionals
+    MINI_APP_URL = getenv("MINI_APP_URL", "").strip().rstrip("/")
+    MINI_APP_PORT = _env_int("MINI_APP_PORT") or 8080
     GROQ_API_KEY = getenv("GROQ_API_KEY", "").strip()
     BOT_NAME = getenv("BOT_NAME", "Emilia")
     SUPPORT_CHAT = getenv("SUPPORT_CHAT", "").removeprefix("@")
@@ -156,5 +158,9 @@ class Config:
             raise ValueError("MONGO_DB_URL must be a MongoDB connection URI")
         if not cls.REDIS_URL.startswith(("redis://", "rediss://")):
             raise ValueError("REDIS_URL must be a Redis connection URI")
+        if cls.MINI_APP_URL and not re.fullmatch(
+            r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?", cls.MINI_APP_URL
+        ):
+            raise ValueError("MINI_APP_URL must be a public HTTPS origin")
         cls.BOT_ID = int(cls.TOKEN.partition(":")[0])
         ZoneInfo(cls.TIMEZONE)

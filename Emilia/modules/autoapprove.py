@@ -1,7 +1,10 @@
+import asyncio
+
 import aiohttp
 from pymongo.errors import PyMongoError
 from pyrogram import Client, filters
-from pyrogram.errors import PeerIdInvalid, RPCError, UserIsBlocked
+from pyrogram.enums import ChatJoinRequestQueryResult as Decision
+from pyrogram.errors import PeerIdInvalid, QueryIdInvalid, RPCError, UserIsBlocked
 from pyrogram.types import (
     CallbackQuery,
     ChatJoinRequest,
@@ -15,13 +18,14 @@ from Emilia.config import Config
 from Emilia.custom_filter import callbackquery, command
 from Emilia.database.autoapprove import cache, get_autoapprove_mode, set_autoapprove_mode
 from Emilia.database.federations import get_chat_fed, get_fban_user
-from Emilia.database.welcome import GetCaptchaSettings, isRuleCaptcha
+from Emilia.database.welcome import get_captcha_policy
 from Emilia.locales import tr
 from Emilia.modules.greetings.captcha.captcharules_button import ruleCaptchaButton
 from Emilia.modules.greetings.captcha.text_captcha import dispatch_text_math_captcha
 from Emilia.services import captcha
 from Emilia.utils.chat_context import effective_chat_id
 from Emilia.utils.chat_status import bot_has_permission, user_has_permission
+from Emilia.utils.client_context import bot_id
 from Emilia.utils.decorators import anonadmin_checker, log_to_channel
 from Emilia.utils.http import get
 from Emilia.utils.message_actor import actor_id, actor_name
@@ -110,60 +114,89 @@ async def check_cas(user_id: int) -> bool | None:
 
 @Client.on_chat_join_request(filters.group | filters.channel)
 async def autoapprove_handler(client: Client, request: ChatJoinRequest):
-    chat_id = request.chat.id
-    user_id = request.from_user.id
-    mode = await get_autoapprove_mode(chat_id)
-
-    if mode == "off":
-        return
-
-    # Anti-spam hook (Runs for antispam, rules, and captcha modes)
-    if mode in ["antispam", "rules", "captcha"]:
-        # Check FedBans
-        fed_id = await get_chat_fed(chat_id)
-        if fed_id:
-            is_fed_banned, _, _ = await get_fban_user(fed_id, str(user_id))
-            if is_fed_banned:
+    query_id = getattr(request, "query_id", None)
+    chat_id, user_id = request.chat.id, request.from_user.id
+    try:
+        # Reserve time for the initial Telegram response inside its 10 second deadline.
+        async with asyncio.timeout(6 if query_id else None):
+            decision, challenge, label = await _screen_request(client, request, query_id)
+    except TimeoutError:
+        decision, challenge, label = Decision.QUEUE, None, None
+    try:
+        if query_id:
+            if challenge and challenge.get("guardian_id"):
+                url = f"{Config.MINI_APP_URL}/guardian/{bot_id(client)}/{challenge['token']}"
                 try:
-                    await client.decline_chat_join_request(chat_id, user_id)
-                except (RPCError, OSError):
-                    pass
-                return
-
-        # Check CAS
-        is_cas_banned = await check_cas(user_id)
-        if is_cas_banned is None:
-            return
-        if is_cas_banned:
-            try:
-                await client.decline_chat_join_request(chat_id, user_id)
-            except (RPCError, OSError):
-                pass
-            return
-
-    # Mode: antispam / on -> Approve immediately
-    if mode in ["on", "antispam"]:
-        try:
+                    await client.send_chat_join_request_web_app(query_id, url)
+                    return
+                except QueryIdInvalid:
+                    await captcha.clear_guardian(challenge)
+                    await _send_join_prompt(client, request, challenge, label)
+                    return
+                except RPCError as exc:
+                    LOGGER.warning(
+                        "Guardian web app unavailable in %s (%s); falling back to queued prompt",
+                        chat_id,
+                        type(exc).__name__,
+                    )
+                    await captcha.clear_guardian(challenge)
+            await client.answer_chat_join_request_query(query_id, decision)
+        elif decision == Decision.APPROVE:
             await client.approve_chat_join_request(chat_id, user_id)
-        except (RPCError, OSError) as e:
-            LOGGER.error(f"Failed to approve join request: {e}")
-        return
+        elif decision == Decision.DECLINE:
+            await client.decline_chat_join_request(chat_id, user_id)
+        if challenge:
+            await _send_join_prompt(client, request, challenge, label)
+    except (RPCError, OSError) as exc:
+        LOGGER.warning(
+            "Join request in %s could not be processed (%s)", chat_id, type(exc).__name__
+        )
 
-    if mode not in {"captcha", "rules"}:
-        return
-    captcha_mode, captcha_text, _ = await GetCaptchaSettings(chat_id)
+
+async def _screen_request(client, request, query_id):
+    chat_id, user_id = request.chat.id, request.from_user.id
+    mode = await get_autoapprove_mode(chat_id)
+    if mode == "on":
+        return Decision.APPROVE, None, None
+    if mode not in {"antispam", "rules", "captcha"}:
+        return Decision.QUEUE, None, None
+    fed_id = await get_chat_fed(chat_id)
+    if fed_id and (await get_fban_user(fed_id, user_id))[0]:
+        return Decision.DECLINE, None, None
+    banned = await check_cas(user_id)
+    if banned is None:
+        return Decision.QUEUE, None, None
+    if banned:
+        return Decision.DECLINE, None, None
+    if mode == "antispam":
+        return Decision.APPROVE, None, None
+    policy = await get_captcha_policy(chat_id, user_id)
+    if mode == "captcha" and policy["verified"] and not policy["reverify"]:
+        return Decision.APPROVE, None, None
+    stage = "rules" if mode == "rules" else policy["mode"]
+    # A single acceptance of the rules also proves the user tapped.
+    if stage == "button" and policy["rules"]:
+        stage = "rules"
     challenge = await captcha.begin(
         client,
         chat_id,
         user_id,
-        "rules" if mode == "rules" else captcha_mode,
+        stage,
+        request_mode=mode,
         source="join_request",
-        rules=mode == "rules" or await isRuleCaptcha(chat_id),
+        guardian_id=query_id if Config.MINI_APP_URL and stage != "button" else None,
+        rules=mode == "rules" or policy["rules"],
         private_chat_id=getattr(request, "user_chat_id", None) or user_id,
         chat_title=request.chat.title,
     )
+    return Decision.QUEUE, challenge, policy["label"]
+
+
+async def _send_join_prompt(client, request, challenge, captcha_text):
+    chat_id, user_id = challenge["chat_id"], challenge["user_id"]
+    captcha_mode = challenge["mode"]
     try:
-        if mode == "rules":
+        if captcha_mode == "rules":
             await ruleCaptchaButton(client, request, chat_id, 0, challenge=challenge)
         elif captcha_mode in {"text", "math"}:
             await dispatch_text_math_captcha(
@@ -192,9 +225,8 @@ async def autoapprove_handler(client: Client, request: ChatJoinRequest):
             if not await captcha.publish_prompt(challenge, sent, keyboard):
                 await sent.delete()
     except (UserIsBlocked, PeerIdInvalid):
-        await captcha.remove(challenge)
+        LOGGER.info("Join request in %s can be resumed in private", chat_id)
     except Exception as e:
-        await captcha.remove(challenge)
         LOGGER.error("Failed to send join-request verification: %s", e)
 
 

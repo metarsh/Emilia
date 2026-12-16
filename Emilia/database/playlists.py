@@ -893,3 +893,37 @@ async def recover_mutations():
                 await _recover_playlist(document["playlist_id"])
         except Exception:
             LOGGER.exception("Could not recover playlist mutation")
+
+
+def order_revision(rows):
+    import hashlib
+    import json
+
+    return hashlib.sha256(json.dumps([s["video_id"] for s in rows]).encode()).hexdigest()
+
+
+@serialized(playlists, playlist_songs)
+async def reorder_owned(playlist_id, owner, revision, order):
+    from Emilia.database.playlist_order import repair_order
+
+    item = await playlists.find_one(
+        {
+            "playlist_id": playlist_id,
+            "owner_id": owner,
+            "banned": {"$ne": True},
+            "deleting": {"$ne": True},
+        },
+        {"_id": 1},
+    )
+    if not item:
+        return False
+    rows = (
+        await playlist_songs.find({"playlist_id": playlist_id}, {"video_id": 1})
+        .sort("position", 1)
+        .to_list(length=MAX_SONGS_PER_PLAYLIST + 1)
+    )
+    if revision != order_revision(rows) or sorted(order) != list(range(len(rows))):
+        return False
+    await repair_order(playlists, playlist_songs, playlist_id, [rows[i]["video_id"] for i in order])
+    await playlists.update_one({"playlist_id": playlist_id}, {"$set": {"updated_at": _now()}})
+    return True

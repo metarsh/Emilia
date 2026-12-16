@@ -14,7 +14,7 @@ MAX_FILTERS = 69
 async def add_filter_db(
     chat_id: int,
     filter_name: str,
-    content: str | None,
+    content: str | dict | None,
     text: str | dict | None,
     data_type: int,
     reply_to_sender: bool = False,

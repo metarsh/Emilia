@@ -1,5 +1,4 @@
 import asyncio
-from html import escape
 
 from pymongo.errors import PyMongoError
 from pyrogram import Client, filters
@@ -10,18 +9,19 @@ from pyrogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
+    WebAppInfo,
 )
 from redis.exceptions import RedisError
 
 from Emilia.application import LOGGER, db
+from Emilia.config import Config
 from Emilia.custom_filter import callbackquery, command
 from Emilia.database.blocklists import blocklist_snapshot, clear_reviewed_blocklist
 from Emilia.database.connection import get_settings_groups, remember_settings_group
 from Emilia.database.rules import get_rules
 from Emilia.locales import tr
 from Emilia.services.group_setup import apply_antiflood, apply_setup, get_setup
-from Emilia.ui.keyboard import keyboard, link
-from Emilia.ui.message import Screen, card_text
+from Emilia.ui.message import Screen
 from Emilia.ui.moderation import (
     GROUPS_PER_PAGE,
     blocklist_review,
@@ -38,7 +38,9 @@ from Emilia.ui.onboarding import (
     setup_permissions,
     setup_saved,
 )
+from Emilia.ui.personal import delete_panel, is_panel, panel_id, personal_actor, personal_reply
 from Emilia.utils.cb_token import stash, unstash
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES
 from Emilia.utils.chat_status import (
     get_chat_member_cached,
     member_has_permission,
@@ -193,7 +195,7 @@ async def _admin(client, chat_id: int, user_id: int):
 
 async def _group_title(client, chat_id: int) -> str | None:
     group = await client.get_chat(chat_id)
-    if group.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if group.type in GROUP_CHAT_TYPES:
         return group.title or str(chat_id)
     return None
 
@@ -304,9 +306,22 @@ async def onboarding_pm_callback(client, query):
     await screen.edit(query.message)
 
 
-async def _settings_hub(chat_id: int, title: str) -> Screen:
+async def _settings_hub(chat_id: int, title: str, *, dm_client=None) -> Screen:
     (values, _), entries = await asyncio.gather(get_setup(chat_id), blocklist_snapshot(chat_id))
-    return group_settings(title, chat_id, values, len(entries))
+    screen = group_settings(title, chat_id, values, len(entries))
+    if dm_client:
+        row = [InlineKeyboardButton("Preview", callback_data=f"gs:{chat_id}:preview")]
+        if Config.MINI_APP_URL:
+            row.append(
+                InlineKeyboardButton(
+                    "Dashboard",
+                    web_app=WebAppInfo(
+                        url=f"{Config.MINI_APP_URL}/settings/{bot_id(dm_client)}/{chat_id}"
+                    ),
+                )
+            )
+        screen.reply_markup.inline_keyboard.insert(-1, row)
+    return screen
 
 
 async def _settings_groups(client, user_id: int, page: int | None = None) -> Screen:
@@ -326,7 +341,7 @@ async def _settings_groups(client, user_id: int, page: int | None = None) -> Scr
     names = await asyncio.gather(*(visible(chat_id) for chat_id in items))
     available = [(chat_id, name) for chat_id, name in zip(items, names, strict=True) if name]
     if page is None and len(groups) == 1 and available:
-        return await _settings_hub(*available[0])
+        return await _settings_hub(*available[0], dm_client=client)
     return group_picker(available, number, total)
 
 
@@ -344,7 +359,7 @@ async def settings_redirect(client, message, chat_id: int | None):
             if title is None:
                 return await message.reply_text(tr("ui.settings.invalid_group"))
             await remember_settings_group(bot_id(client), actor, chat_id)
-            screen = await _settings_hub(chat_id, title)
+            screen = await _settings_hub(chat_id, title, dm_client=client)
     except _READ_ERRORS:
         return await message.reply_text(tr("ui.settings.try_again"))
     await screen.reply(message)
@@ -352,6 +367,9 @@ async def settings_redirect(client, message, chat_id: int | None):
 
 @callbackquery(r"gs:groups(?::[0-9]{1,4})?$", access=CallbackAccess(public=True))
 async def group_selector_callback(client, query):
+    if is_panel(query.message) and personal_actor(query):
+        await query.answer()
+        return await delete_panel(query.message)
     if not _private_actor(query):
         return await query.answer()
     _, _, *parts = query.data.split(":")
@@ -371,32 +389,29 @@ async def group_selector_callback(client, query):
 async def settings_command(client, message):
     if message.chat.type == ChatType.PRIVATE:
         return await settings_redirect(client, message, None)
-    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if message.chat.type not in GROUP_CHAT_TYPES:
         return
-    screen = Screen(
-        card_text(tr("ui.group_settings"), escape(tr("ui.settings.group_intro"))),
-        keyboard(
-            (
-                link(
-                    tr("ui.group_settings"),
-                    f"https://t.me/{bot_username(client)}?start=settings_{message.chat.id}",
-                    style=ButtonStyle.PRIMARY,
-                ),
-            ),
-        ),
-    )
-    await screen.reply(message)
+    if not message.from_user or message.sender_chat:
+        return await personal_reply(message, "", start=f"settings_{message.chat.id}")
+    chat_id = message.chat.id
+    if not member_is_admin(await _admin(client, chat_id, message.from_user.id)):
+        return await personal_reply(message, tr("ui.settings.admin_required"), start=None)
+    await remember_settings_group(bot_id(client), message.from_user.id, chat_id)
+    screen = await _settings_hub(chat_id, message.chat.title)
+    await personal_reply(message, screen.text, start=f"settings_{chat_id}", **screen.options())
 
 
 @callbackquery(
-    r"gs:-[0-9]{1,16}:(?:open|review|check|list:[0-9]{1,3}|clear:[0-9]{1,3}|toggle:(?:welcome|antiflood|captcha):[01])$",
+    r"gs:-[0-9]{1,16}:(?:open|preview|review|check|list:[0-9]{1,3}|clear:[0-9]{1,3}|toggle:(?:welcome|antiflood|captcha):[01])$",
     access=CallbackAccess(public=True),
 )
 async def group_settings_callback(client, query):
-    if not _private_actor(query):
+    if not personal_actor(query):
         return await query.answer()
     _, target, action, *args = query.data.split(":")
     chat_id = int(target)
+    if is_panel(query.message) and query.message.chat.id != chat_id:
+        return await query.answer()
     stale = False
     try:
         admin = await _admin(client, chat_id, query.from_user.id)
@@ -406,6 +421,12 @@ async def group_settings_callback(client, query):
         if title is None:
             return await query.answer(tr("ui.settings.invalid_group"), show_alert=True)
         owner = member_has_permission(admin, owner=True)
+        if action == "preview" and not is_panel(query.message):
+            from Emilia.ui.settings_widget import send_preview
+
+            values, _ = await get_setup(chat_id)
+            await send_preview(client, query.from_user.id, title, values)
+            return await query.answer()
         if action in {"review", "list"}:
             entries = await blocklist_snapshot(chat_id)
             screen = blocklist_view(
@@ -428,7 +449,7 @@ async def group_settings_callback(client, query):
                 client=client,
                 user_id=query.from_user.id,
                 chat_id=query.message.chat.id,
-                message_id=query.message.id,
+                message_id=panel_id(query.message),
             )
             screen = blocklist_review(
                 title,
@@ -458,9 +479,13 @@ async def group_settings_callback(client, query):
                         chat_id, original, original.choose(option, enabled)
                     )
                     stale = not saved
-                screen = await _settings_hub(chat_id, title)
+                screen = await _settings_hub(
+                    chat_id, title, dm_client=None if is_panel(query.message) else client
+                )
         else:
-            screen = await _settings_hub(chat_id, title)
+            screen = await _settings_hub(
+                chat_id, title, dm_client=None if is_panel(query.message) else client
+            )
     except _WRITE_ERRORS:
         LOGGER.exception("Group settings failed for %s", chat_id)
         return await query.answer(tr("ui.settings.try_again"), show_alert=True)
@@ -475,13 +500,13 @@ async def group_settings_callback(client, query):
 
 @callbackquery(r"gsc:[A-Za-z0-9_-]{16}:(?:clear|cancel)$", access=CallbackAccess(public=True))
 async def confirm_group_blocklist(client, query):
-    if not _private_actor(query):
+    if not personal_actor(query):
         return await query.answer()
     origin = {
         "client": client,
         "user_id": query.from_user.id,
         "chat_id": query.message.chat.id,
-        "message_id": query.message.id,
+        "message_id": panel_id(query.message),
     }
     _, token, action = query.data.split(":")
     try:

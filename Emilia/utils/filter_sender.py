@@ -12,6 +12,7 @@ from Emilia.utils.client_context import bot_id
 from Emilia.utils.message_content import replace_content, text_value
 from Emilia.utils.note_format import NoteFillings
 from Emilia.utils.note_permissions import preview_text_replace
+from Emilia.utils.rich_content import personalize
 from Emilia.utils.saved_message import rules_markup, send_saved_message
 from Emilia.utils.tasks import spawn
 
@@ -73,7 +74,7 @@ async def SendFilterMessage(
         send_saved_message,
         client,
         message.chat.id,
-        content,
+        personalize(content, message),
         text,
         data_type,
         reply_markup=markup,

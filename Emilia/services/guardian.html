@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Join verification</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+/* shared theme */
+html{
+ padding-top:calc(var(--tg-safe-area-inset-top,0px) + var(--tg-content-safe-area-inset-top,0px));
+ padding-bottom:calc(var(--tg-safe-area-inset-bottom,0px) + var(--tg-content-safe-area-inset-bottom,0px));
+ padding-inline:max(calc(var(--tg-safe-area-inset-left,0px) + var(--tg-content-safe-area-inset-left,0px)),calc(var(--tg-safe-area-inset-right,0px) + var(--tg-content-safe-area-inset-right,0px)));
+}
+</style>
+<header>
+<svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3 5 7v8q0 9 11 14 11-5 11-14V7Z M11 16l4 4 7-8"/></svg>
+<div><small>Emilia</small><h1>Join verification</h1></div>
+</header>
+<form>
+<p aria-live="polite">Checking your request…</p>
+<img hidden alt="Verification puzzle">
+<input type="text" hidden aria-label="Your answer" placeholder="Your answer" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="16">
+<button disabled>Continue</button>
+</form>
+<script>
+const tg=window.Telegram?.WebApp, el=s=>document.querySelector(s);
+const button=el('button'),input=el('input'),image=el('img'),note=el('p');
+tg?.ready();
+tg?.expand();
+// Keep short forms in a sheet. Reclaim space on short landscape phone screens.
+if (tg?.isVersionAtLeast('8.0') && ['ios','android'].includes(tg.platform)
+    && matchMedia('(orientation: landscape) and (max-height: 480px)').matches) {
+  tg.onEvent('fullscreenFailed',()=>tg.expand())
+  tg.requestFullscreen()
+}
+let current={},done=false,reload=false;
+async function step(data={}){
+  button.disabled=true;
+  reload=false;
+  try{
+    const res=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({init:tg?.initData,...data})});
+    if(res.status===410){note.textContent='This check has closed. Open /start in our chat to see pending requests.';done=true;image.hidden=input.hidden=true;button.textContent='Close';button.disabled=false;return}
+    if(!res.ok)throw Error();
+    const out=await res.json();
+    if(out.next)return step();
+    if(out.retry){
+      note.textContent='Try again. Attempts left: '+out.retry;
+      current.attempts++;
+      input.value='';
+      input.focus();
+    }else{
+      current={stage:out.stage,attempts:out.attempts};
+      if(out.title)el('h1').textContent=out.title;
+      if(out.done)el('small').textContent='Emilia';
+      image.hidden=input.hidden=!out.image;
+      input.inputMode=out.stage==='math'?'numeric':'text';
+      if(out.image)image.src='data:image/png;base64,'+out.image;
+      input.value='';
+      done=!!out.done;
+      note.textContent=out.done||out.rules||({math:'Solve the sum.',text:'Type the characters you see.',button:'One last check before you join.'})[out.stage];
+      button.textContent=done?'Close':out.rules?'I agree':out.image?'Check answer':'I’m human';
+    }
+  }catch(error){
+    note.textContent='Reopen verification in Telegram or use /start in my private chat to resume.';
+    reload=error instanceof TypeError;
+    if(reload)note.textContent='Connection interrupted. Reload your check to continue.';
+    button.textContent=reload?'Reload':'Close';
+    done=!reload;
+    image.hidden=input.hidden=true;
+  }
+  button.disabled=false;
+}
+el('form').onsubmit=e=>{
+  e.preventDefault();
+  if(button.disabled)return;
+  if(reload)return step();
+  if(done)return tg?.close();
+  if(!input.hidden&&!input.value.trim())return input.focus();
+  step({...current,answer:input.value});
+};
+step();
+</script>
+</html>

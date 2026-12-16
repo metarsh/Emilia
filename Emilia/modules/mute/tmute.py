@@ -66,6 +66,9 @@ async def mute(client: Client, message: Message):
         time_val=time_val,
         actor_html=actor_html,
     )
+    msg += (
+        f'\nUntil <tg-time unix="{int(temp_mute.timestamp())}">{temp_mute:%d %b %H:%M %Z}</tg-time>'
+    )
     if reason:
         msg += tr("bans.execute_operation_reason", reason=html.escape(reason))
 

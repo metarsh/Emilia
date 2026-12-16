@@ -3,9 +3,10 @@ from pyrogram.enums import ChatType
 from Emilia.custom_filter import callbackquery, command
 from Emilia.locales import tr
 from Emilia.locales.help import HelpPage
-from Emilia.ui.help import directory, find_guide, guide_detail, guide_path, help_handoff
+from Emilia.ui.help import directory, find_guide, guide_detail, guide_path
 from Emilia.ui.message import Screen
-from Emilia.utils.client_context import bot_name, bot_username
+from Emilia.ui.personal import delete_panel, is_panel, personal_actor, personal_reply
+from Emilia.utils.client_context import bot_name
 from Emilia.utils.menu_guard import CallbackAccess
 
 
@@ -20,10 +21,11 @@ def _screen(client, name: str) -> Screen:
 async def help_command(client, message):
     arguments = message.text.split(maxsplit=1)
     name = arguments[1].strip() if len(arguments) > 1 else ""
-    if message.chat.type == ChatType.PRIVATE:
-        await _screen(client, name).reply(message)
-    else:
-        await help_handoff(bot_username(client), find_guide(name)).reply(message)
+    screen = _screen(client, name)
+    guide = find_guide(name)
+    await personal_reply(
+        message, screen.text, start=f"help_{guide.id}" if guide else "help_", **screen.options()
+    )
 
 
 @command("start", group=9, chat_scope="any")
@@ -42,9 +44,12 @@ async def help_redirect(client, message):
     access=CallbackAccess(public=True),
 )
 async def help_button(client, query):
-    if query.message.chat.type != ChatType.PRIVATE:
+    if not personal_actor(query):
         return await query.answer()
     _, action, *parts = query.data.split(":")
+    if is_panel(query.message) and action == "start":
+        await query.answer()
+        return await delete_panel(query.message)
     if action == "start":
         from Emilia.modules.start.start import show_home
 

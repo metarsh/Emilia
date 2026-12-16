@@ -2,7 +2,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from pyrogram.enums import ChatType, ParseMode
+from pyrogram.enums import ParseMode
 from pyrogram.types import ReplyParameters
 
 from Emilia.application import LOGGER
@@ -16,6 +16,7 @@ from Emilia.utils.archive import (
     extract_zip,
     run_archive,
 )
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES
 from Emilia.utils.chat_status import is_user_admin
 from Emilia.utils.forward_origin import fwd_date
 
@@ -27,7 +28,7 @@ async def _archive_command(client, message, *, extract=False):
         return await message.reply_text(
             tr("zip.reply_zip_file") if extract else tr("zip.reply_file")
         )
-    if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if message.chat.type in GROUP_CHAT_TYPES:
         sender_id = message.from_user.id if message.from_user else None
         if not await is_user_admin(message, user_id=sender_id, silent=False):
             return

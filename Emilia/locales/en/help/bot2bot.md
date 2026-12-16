@@ -10,13 +10,14 @@ Replace `<...>` with required input; `[...]` is optional. Do not type those brac
 
 **Admin commands:**
 
-- `/bot2bot [off|admin|all]`: View or change which bots can send me commands.
+- `/bot2bot [off|admin|trusted|all]`: View or change which bots can send me commands.
 - `/bot2botskipreview [on|off]`: View or change whether allowed bots can run commands without admin approval.
 
 **Bot modes:**
 
 - `off`: Ignore commands from other bots. This is the default.
 - `admin`: Allow commands from bots that are group admins.
+- `trusted`: Only allow named commands from approved bots. Use `/botaccess @bot ping anime` to set the list or `/botaccess @bot off` to remove it.
 - `all`: Allow commands from any bot in the group.
 
 **Admin review:**

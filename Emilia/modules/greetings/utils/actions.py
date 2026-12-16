@@ -1,6 +1,7 @@
-from pyrogram.enums import ChatMemberStatus, ChatType
+from pyrogram.enums import ChatJoinRequestQueryResult, ChatMemberStatus, ChatType
 from pyrogram.errors import (
     HideRequesterMissing,
+    QueryIdInvalid,
     RPCError,
     UserAlreadyParticipant,
     UserNotParticipant,
@@ -72,6 +73,8 @@ async def passedAction(
 
         mode = await get_autoapprove_mode(chat_id)
         expected = "rules" if challenge and challenge.get("mode") == "rules" else "captcha"
+        if challenge and challenge.get("request_mode"):
+            expected = challenge["request_mode"]
         if (
             mode not in {"captcha", "rules"}
             or (challenge and "mode" in challenge and mode != expected)
@@ -81,7 +84,15 @@ async def passedAction(
         if challenge and not await mark_approving(challenge):
             raise ValueError("This CAPTCHA is no longer active")
         try:
-            await client.approve_chat_join_request(chat_id, user_id)
+            if challenge and challenge.get("guardian_id"):
+                try:
+                    await client.answer_chat_join_request_query(
+                        challenge["guardian_id"], ChatJoinRequestQueryResult.APPROVE
+                    )
+                except QueryIdInvalid:
+                    await client.approve_chat_join_request(chat_id, user_id)
+            else:
+                await client.approve_chat_join_request(chat_id, user_id)
         except (HideRequesterMissing, UserAlreadyParticipant) as error:
             if challenge:
                 await remove(challenge)
@@ -113,7 +124,15 @@ async def failedAction(
     if source == "join_request":
         if challenge and not await is_current(challenge):
             return
-        await client.decline_chat_join_request(chat_id, user_id)
+        if challenge and challenge.get("guardian_id"):
+            try:
+                await client.answer_chat_join_request_query(
+                    challenge["guardian_id"], ChatJoinRequestQueryResult.DECLINE
+                )
+            except QueryIdInvalid:
+                await client.decline_chat_join_request(chat_id, user_id)
+        else:
+            await client.decline_chat_join_request(chat_id, user_id)
         return
     async with member_restriction_claim(chat_id, user_id):
         member = await client.get_chat_member(chat_id, user_id)

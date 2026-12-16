@@ -1,4 +1,5 @@
 +++
+button = "Federations"
 title = "Federations"
 children = ["federation-admin", "federation-owner", "federation-users"]
 +++

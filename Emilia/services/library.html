@@ -1,0 +1,89 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My playlists</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+/* shared theme */
+html{
+ padding-top:calc(var(--tg-safe-area-inset-top,0px) + var(--tg-content-safe-area-inset-top,0px));
+ padding-bottom:calc(var(--tg-safe-area-inset-bottom,0px) + var(--tg-content-safe-area-inset-bottom,0px));
+ padding-inline:max(calc(var(--tg-safe-area-inset-left,0px) + var(--tg-content-safe-area-inset-left,0px)),calc(var(--tg-safe-area-inset-right,0px) + var(--tg-content-safe-area-inset-right,0px)));
+}
+</style>
+<header>
+<svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h5m4 0h13M5 16h14m4 0h4M5 25h6m4 0h12"/><circle cx="12" cy="7" r="3"/><circle cx="21" cy="16" r="3"/><circle cx="13" cy="25" r="3"/></svg>
+<div><small>Emilia</small><h1>My playlists</h1></div>
+</header>
+<button class="secondary" hidden id="back">← My playlists</button>
+<div id="library"></div>
+<section id="tracks"></section>
+<footer><button id="save" hidden>Save order</button><p role="status">Loading playlists…</p></footer>
+<script>
+const app=window.Telegram?.WebApp, el=s=>document.querySelector(s)
+const library=el('#library'),tracks=el('#tracks'),save=el('#save'),back=el('#back'),note=el('p')
+app?.ready()
+app?.expand()
+let order=[],current,playlist,busy=false
+function draw(){
+  tracks.replaceChildren()
+  order.forEach((index,i)=>{
+    const row=document.createElement('div'),title=document.createElement('span')
+    row.className='line'
+    title.textContent=(i+1)+'. '+current.tracks[index]
+    row.append(title)
+    for(const direction of [-1,1]){
+      const button=document.createElement('button'),to=i+direction
+      button.textContent=direction<0?'↑':'↓'
+      button.setAttribute('aria-label','Move '+current.tracks[index]+(direction<0?' up':' down'))
+      button.disabled=to<0||to>=order.length
+      button.onclick=()=>{
+        if(busy)return
+        order.splice(to,0,order.splice(i,1)[0])
+        draw()
+        tracks.children[to].scrollIntoView({block:'nearest'})
+        note.textContent=save.disabled?'':'Unsaved changes'
+      }
+      row.append(button)
+    }
+    tracks.append(row)
+  })
+  save.disabled=order.every((v,i)=>i===v)
+}
+async function load(id,write=false){
+  if(busy)return
+  busy=true
+  note.textContent=write?'Saving…':'Loading…'
+  library.replaceChildren()
+  tracks.replaceChildren()
+  back.hidden=save.hidden=true
+  try{
+    const res=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({init:app?.initData,playlist:id,...(write?{revision:current.revision,order}:{})})})
+    if(!res.ok)throw Error(res.status===409?'The playlist changed. Open it again.':'Reopen Playlists in Telegram.')
+    current=await res.json()
+    playlist=id
+    note.textContent=''
+    el('h1').textContent=current.title||'My playlists'
+    if(!id){
+      if(!current.lists.length)note.textContent='Create a playlist in Telegram first.'
+      current.lists.forEach(item=>{
+        const b=document.createElement('button'),count=document.createElement('small')
+        count.textContent=item.count===1?'1 track':item.count+' tracks'
+        b.append(item.title,count)
+        b.onclick=()=>load(item.id)
+        library.append(b)
+      })
+    }else{
+      order=current.tracks.map((_,i)=>i)
+      back.hidden=false
+      save.hidden=order.length<2
+      draw()
+      note.textContent=write?'Order saved.':order.length<2?'Add at least two tracks to reorder.':'Use the arrows to change the order.'
+    }
+  }catch(error){
+    back.hidden=false
+    note.textContent=error instanceof TypeError?'Connection interrupted. Reload before trying again.':error.message
+  }finally{busy=false}
+}
+save.onclick=()=>load(playlist,true)
+back.onclick=()=>load()
+load()
+</script></html>

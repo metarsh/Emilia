@@ -6,13 +6,13 @@ from pyrogram.errors import RPCError
 from Emilia.database.connection import get_allow_connection, get_connection
 from Emilia.locales import tr
 from Emilia.utils.auth import is_dev
-from Emilia.utils.chat_context import bind_target, origin_message
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES, bind_target, origin_message
 from Emilia.utils.chat_status import get_chat_member_cached, member_is_admin, member_is_present
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.get_user import normalize_peer
 from Emilia.utils.message_actor import actor_id
 
-CONNECTION_TYPES = (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL)
+CONNECTION_TYPES = (*GROUP_CHAT_TYPES, ChatType.CHANNEL)
 
 
 class ConnectionAccessDenied(PermissionError):

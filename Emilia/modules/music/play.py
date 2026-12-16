@@ -5,6 +5,7 @@ import os
 import random
 import re
 from dataclasses import dataclass
+from html import escape
 
 from ntgcalls import BaseRTCException, ConnectionNotFound
 from pyrogram import Client, filters
@@ -23,7 +24,6 @@ from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    InputMediaPhoto,
     LinkPreviewOptions,
     Message,
 )
@@ -99,6 +99,9 @@ from Emilia.services.assistant_membership import (
 from Emilia.services.assistant_membership import (
     forget_assistant_membership as forget_assistant_membership,
 )
+from Emilia.ui.keyboard import compact_label
+from Emilia.ui.message import Screen, linked_text, public_web_url
+from Emilia.ui.personal import delete_panel, is_panel, panel_id, personal_reply, send_for_panel
 from Emilia.utils.chat_status import is_user_admin
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.command_policy import check_chat_scope
@@ -173,11 +176,19 @@ async def _is_in_call(chat_id):
         return False
 
 
-async def _safe_edit_reply_markup(message, markup):
+async def _refresh_player(chat_id):
+    """Keep command and button changes on the same active player."""
+    message_id = await get_playback_message_id(chat_id)
+    if not message_id:
+        return
+    track = await get_now_playing(chat_id)
+    if not track:
+        return
+    markup = _build_playback_markup(track, paused=await get_paused(chat_id))
     try:
-        await message.edit_reply_markup(markup)
-    except RPCError as e:
-        LOGGER.debug("[Music] Failed to edit reply markup: %s", e)
+        await pgram.edit_message_reply_markup(chat_id, message_id, reply_markup=markup)
+    except RPCError as error:
+        LOGGER.debug("[Music] Player no longer editable in %s: %s", chat_id, error)
 
 
 def _fmt_duration(seconds):
@@ -192,54 +203,47 @@ def _fmt_duration(seconds):
     return f"{m}:{s:02d}"
 
 
-def _build_playback_markup(track_info: dict, chat_id: int = None):
-    loop_mode = track_info.get("loop_mode", "off")
-    shuffle = track_info.get("shuffle", False)
-
-    loop_label = {
-        "off": "music.repeat_off",
-        "one": "music.repeat_track",
-        "all": "music.repeat_queue",
-    }.get(loop_mode, "music.repeat_off")
-    shuffle_text = tr("music.shuffle_build_playback_markup" if shuffle else "music.shuffle_off")
-
-    rows = [
+def _library_row(track):
+    video_id = track.get("id")
+    if not video_id or len(f"pl_like:{video_id}".encode()) > 64:
+        return []
+    return [
         [
-            InlineKeyboardButton(
-                tr("music.pause"),
-                callback_data="music_pause",
-                style=ButtonStyle.PRIMARY,
-            ),
-            InlineKeyboardButton(
-                tr("music.resume"),
-                callback_data="music_resume",
-            ),
-            InlineKeyboardButton(tr("music.skip"), callback_data="music_skip"),
-        ],
-        [
-            InlineKeyboardButton(
-                tr(loop_label),
-                callback_data=f"music_loop:{loop_mode}",
-            ),
-            InlineKeyboardButton(shuffle_text, callback_data="music_shuffle"),
-            InlineKeyboardButton(
-                tr("music.stop"), callback_data="music_stop", style=ButtonStyle.DANGER
-            ),
-        ],
+            InlineKeyboardButton(tr("music.save_to_liked"), callback_data=f"pl_like:{video_id}"),
+            InlineKeyboardButton(tr("music.playlists"), callback_data="pl:root::new"),
+        ]
     ]
 
-    video_id = track_info.get("id") or ""
-    if video_id:
-        rows.append(
+
+def _build_playback_markup(track_info, *, paused=False):
+    loop = track_info.get("loop_mode", "off")
+    loop_label = {"one": "music.repeat_track", "all": "music.repeat_queue"}.get(
+        loop, "music.repeat_off"
+    )
+    shuffle = (
+        "music.shuffle_build_playback_markup" if track_info.get("shuffle") else "music.shuffle_off"
+    )
+    action = "resume" if paused else "pause"
+    return InlineKeyboardMarkup(
+        [
             [
                 InlineKeyboardButton(
-                    tr("music.save_to_liked"), callback_data=f"pl_like:{video_id}"
+                    tr(f"music.{action}"),
+                    callback_data=f"music_{action}",
+                    style=ButtonStyle.PRIMARY,
                 ),
-                InlineKeyboardButton(tr("music.playlists"), callback_data="pl:root::new"),
-            ]
-        )
-
-    return InlineKeyboardMarkup(rows)
+                InlineKeyboardButton(tr("music.skip"), callback_data="music_skip"),
+                InlineKeyboardButton(
+                    tr("music.stop"), callback_data="music_stop", style=ButtonStyle.DANGER
+                ),
+            ],
+            [
+                InlineKeyboardButton(tr(loop_label), callback_data=f"music_loop:{loop}"),
+                InlineKeyboardButton(tr(shuffle), callback_data="music_shuffle"),
+            ],
+            *_library_row(track_info),
+        ]
+    )
 
 
 def _build_menu_markup(total: int):
@@ -262,32 +266,32 @@ def _build_menu_markup(total: int):
     return InlineKeyboardMarkup(rows)
 
 
+def _track_link(track, width=76):
+    title = compact_label(track.get("title") or tr("music.untitled"), width)
+    url = track.get("webpage_url")
+    return linked_text(title, url) if public_web_url(url) else escape(title)
+
+
 def _build_caption(track_info, mention, prefix=tr("music.events.playing_now")):
-    loop_mode = track_info.get("loop_mode", "off")
-    shuffle = track_info.get("shuffle", False)
-    extra = ""
-    if loop_mode in ("one", "all"):
-        extra += "\n" + tr("music.repeat_track" if loop_mode == "one" else "music.repeat_queue")
-    if shuffle:
-        extra += tr("music.shuffle_build_caption")
-
-    title = track_info["title"]
-    url = track_info.get("webpage_url")
-    track_display = f"[{title}]({url})" if url else title
-    user_label = ""
+    details = []
+    if track_info.get("duration"):
+        details.append(f"<code>{_fmt_duration(track_info['duration'])}</code>")
     if mention == "Autoplay":
-        user_label = " · " + tr("music.autoplay_youtube_mix")
-    elif mention:
-        user_label = " · " + tr("music.requested_by", user=mention)
-
+        details.append(tr("music.autoplay_youtube_mix"))
+    elif mention and mention != "User":
+        # Telegram mentions may already be HTML. Rebuild the link from the saved ID.
+        name = html.unescape(re.sub(r"^<a [^>]+>(.*)</a>$", r"\1", str(mention), flags=re.S))
+        user = escape(compact_label(name, 26))
+        uid = track_info.get("user_id")
+        if isinstance(uid, int) and uid > 0:
+            user = f'<a href="tg://user?id={uid}">{user}</a>'
+        details.append(tr("music.requested_by", user=user))
     return tr(
         "music.track_duration_user",
-        prefix=prefix.strip("*"),
-        track_display=track_display,
-        duration=_fmt_duration(track_info.get("duration")),
-        user_label=user_label,
-        extra=extra,
-    )
+        prefix=escape(prefix.strip("*")),
+        track_display=_track_link(track_info),
+        details="   ".join(details),
+    ).rstrip()
 
 
 def _menu_text(cand, idx, total):
@@ -295,8 +299,8 @@ def _menu_text(cand, idx, total):
         "music.pick_track_track_channel_duration_use_browse_then",
         idx=idx + 1,
         total=total,
-        title=cand["title"],
-        uploader=cand.get("uploader", "Unknown"),
+        title=escape(compact_label(cand["title"], 76)),
+        uploader=escape(compact_label(cand.get("uploader") or "Unknown", 32)),
         duration=_fmt_duration(cand.get("duration")),
     )
 
@@ -465,6 +469,17 @@ async def prefetch_next(chat_id):
     task.add_done_callback(lambda done, key=chat_id: _clear_prefetch_task(key, done))
 
 
+async def _send_player_text(chat_id, reply_message, text, markup):
+    options = {
+        "parse_mode": ParseMode.HTML,
+        "reply_markup": markup,
+        "link_preview_options": LinkPreviewOptions(is_disabled=True),
+    }
+    if reply_message is not None:
+        return await reply_message.reply_text(text, **options)
+    return await pgram.send_message(chat_id, text, **options)
+
+
 async def _start_playback(
     chat_id,
     track_info,
@@ -487,11 +502,15 @@ async def _start_playback(
         track_url = track_info.get("webpage_url")
         if now_url == track_url or any(t.get("webpage_url") == track_url for t in existing):
             target = menu_message or reply_message
+            deleted_menu = False
             if menu_message:
-                await menu_message.delete()
-            await target.reply_text(
-                text=tr("music.this_track_is_already_in_the_queue"),
-            )
+                await delete_panel(menu_message)
+                deleted_menu = True
+            notice = tr("music.this_track_is_already_in_the_queue")
+            if target and (not deleted_menu or is_panel(target)):
+                await send_for_panel(target, notice, client=pgram)
+            else:
+                await pgram.send_message(chat_id, notice)
             return
 
         if user_id is not None:
@@ -501,16 +520,14 @@ async def _start_playback(
         pos = await add_to_queue(chat_id, track_info)
         if menu_message:
             try:
-                await menu_message.delete()
+                await delete_panel(menu_message)
             except RPCError:
                 pass
         cap = _build_caption(track_info, mention, tr("music.added_queue_start_playback", pos=pos))
-        markup = _build_playback_markup(track_info, chat_id)
-        if reply_message is not None:
-            sent = await reply_message.reply_text(text=cap, reply_markup=markup)
-        else:
-            sent = await pgram.send_message(chat_id, text=cap, reply_markup=markup)
-        await set_playback_message_id(chat_id, sent.id)
+        rows = _library_row(track_info)
+        await _send_player_text(
+            chat_id, reply_message, cap, InlineKeyboardMarkup(rows) if rows else None
+        )
         spawn(prefetch_next(chat_id), name=f"prefetch_next:{chat_id}")
         return
 
@@ -519,18 +536,18 @@ async def _start_playback(
     if mention:
         track_info["requester_mention"] = mention
     cap = _build_caption(track_info, mention)
-    markup = _build_playback_markup(track_info, chat_id)
+    track_info["loop_mode"], track_info["shuffle"] = await asyncio.gather(
+        get_loop_mode(chat_id), get_shuffle_mode(chat_id)
+    )
+    markup = _build_playback_markup(track_info)
 
     await _delete_old_playback_message(chat_id)
     if menu_message:
         try:
-            await menu_message.delete()
+            await delete_panel(menu_message)
         except RPCError:
             pass
-    if reply_message is not None:
-        sent = await reply_message.reply_text(text=cap, reply_markup=markup)
-    else:
-        sent = await pgram.send_message(chat_id, text=cap, reply_markup=markup)
+    sent = await _send_player_text(chat_id, reply_message, cap, markup)
 
     ok, err = await asyncio.shield(assistant_task or prepare_assistant(chat_id))
     if not ok:
@@ -584,32 +601,30 @@ async def _start_playback(
     spawn(prefetch_next(chat_id), name=f"prefetch_next:{chat_id}")
 
 
+def _selection_key(message):
+    return f"{message.chat.id}:{panel_id(message)}"
+
+
 async def _show_menu(message: Message, query: str, is_video: bool):
-    msg = await message.reply_text(tr("music.searching"))
+    actor_id, _ = message_actor(message)
     try:
         candidates = await search_youtube(query, limit=8)
     except UserFacingError as error:
-        await report_error("music.search", error, chat_id=message.chat.id)
-        return await msg.edit_text(str(error))
+        return await personal_reply(message, str(error))
     if not candidates:
-        return await msg.edit_text(tr("findanime.no_results_found"))
-    # The anonymous-admin confirmation supplies the real menu owner.
-    actor_id, _ = message_actor(message)
-    await msg.delete()
-    cand = candidates[0]
-    try:
-        sent = await message.reply_photo(
-            photo=cand.get("thumbnail") or THUMB,
-            caption=_menu_text(cand, 0, len(candidates)),
-            reply_markup=_build_menu_markup(len(candidates)),
-        )
-    except (RPCError, OSError):
-        sent = await message.reply_text(
-            _menu_text(cand, 0, len(candidates)),
-            reply_markup=_build_menu_markup(len(candidates)),
-        )
+        return await personal_reply(message, tr("findanime.no_results_found"))
+    screen = Screen(
+        _menu_text(candidates[0], 0, len(candidates)), _build_menu_markup(len(candidates))
+    )
+    sent = await personal_reply(message, screen.text, start=None, **screen.options())
+    if not sent:
+        if not is_panel(message):
+            await message.reply_text(
+                "I couldn’t open the song picker. Try from your personal account and check my admin rights."
+            )
+        return
     await set_menu(
-        message.chat.id,
+        _selection_key(sent),
         {
             "candidates": candidates,
             "index": 0,
@@ -623,7 +638,7 @@ async def _show_menu(message: Message, query: str, is_video: bool):
 
 class _MusicMenuAccess(CallbackAccess):
     async def resolve_owner(self, client, query):
-        menu = await get_menu(query.message.chat.id)
+        menu = await get_menu(_selection_key(query.message))
         if not menu or query.message.id != menu.get("message_id"):
             return None
         query._emilia_music_menu = menu
@@ -638,24 +653,11 @@ async def _navigate(query, delta):
     cands = menu["candidates"]
     i = (menu["index"] + delta) % len(cands)
     menu["index"] = i
-    await set_menu(query.message.chat.id, menu)
-    cand = cands[i]
-    try:
-        await query.message.edit_media(
-            InputMediaPhoto(
-                cand.get("thumbnail") or THUMB, caption=_menu_text(cand, i, len(cands))
-            ),
-            reply_markup=_build_menu_markup(len(cands)),
-        )
-    except RPCError:
-        try:
-            await query.message.edit_caption(
-                _menu_text(cand, i, len(cands)),
-                reply_markup=_build_menu_markup(len(cands)),
-            )
-        except RPCError:
-            pass
     await query.answer()
+    await Screen(_menu_text(cands[i], i, len(cands)), _build_menu_markup(len(cands))).edit(
+        query.message
+    )
+    await set_menu(_selection_key(query.message), menu)
 
 
 async def _check_if_clone(client, target):
@@ -736,8 +738,8 @@ async def menu_next_cb(client, query):
 async def menu_cancel_cb(client, query):
     if await _check_if_clone(client, query):
         return
-    await clear_menu(query.message.chat.id)
-    await query.message.delete()
+    await clear_menu(_selection_key(query.message))
+    await delete_panel(query.message)
     await query.answer(tr("clone.cancelled"))
 
 
@@ -748,23 +750,30 @@ async def menu_choose_cb(client, query):
     menu = query._emilia_music_menu
     # Resolving audio is slow, so the card sits there inviting a second tap
     if not await claim_tap(
-        query.from_user.id, f"music_choose:{query.message.id}", ttl=30, client=client
+        query.from_user.id, f"music_choose:{_selection_key(query.message)}", ttl=30, client=client
     ):
         return await query.answer(tr("music.already_loading_that"))
     await query.answer()
     cand = menu["candidates"][menu["index"]]
     try:
-        await query.message.delete()
         assistant_task = prepare_assistant(query.message.chat.id)
         track_info = await resolve_audio(cand, menu["is_video"])
     except ValueError as ve:
-        return await query.message.reply_text(tr("admin.dare_dare", dare=ve))
+        return await send_for_panel(
+            query.message,
+            tr("admin.dare_dare", dare=ve),
+            fallback_user=query.from_user,
+            client=client,
+        )
     except Exception as e:
         await report_error("music.resolve_audio", e, chat_id=query.message.chat.id)
-        return await query.message.reply_text(
+        return await send_for_panel(
+            query.message,
             str(e)
             if isinstance(e, UserFacingError)
-            else tr("music.failed_to_download_track_try_again")
+            else tr("music.failed_to_download_track_try_again"),
+            fallback_user=query.from_user,
+            client=client,
         )
 
     await _start_playback(
@@ -783,7 +792,7 @@ async def menu_queue_add_cb(client, query):
         return
     menu = query._emilia_music_menu
     if not await claim_tap(
-        query.from_user.id, f"music_queue_add:{query.message.id}", client=client
+        query.from_user.id, f"music_queue_add:{_selection_key(query.message)}", client=client
     ):
         return await query.answer(tr("music.already_adding_that"))
     cand = menu["candidates"][menu["index"]]
@@ -817,6 +826,7 @@ async def _set_playback_paused(chat_id, *, paused):
     try:
         await operation(chat_id)
         await set_paused(chat_id, paused)
+        await _refresh_player(chat_id)
         return True, None
     except (
         RPCError,
@@ -936,9 +946,8 @@ async def _handle_skip(chat_id):
                 LOGGER.warning("[Music] Skip autoplay fetch failed for %s: %s", chat_id, e)
         if not nxt:
             await _do_stop(chat_id)
-            tail = tr("music.loop_one_still_turn_off_loop_off") if skipped_past_loop_one else ""
             return {
-                "caption": tr("music.skipped_track_queue_empty_playback_stopped") + tail,
+                "caption": tr("music.skipped_track_queue_empty_playback_stopped"),
                 "photo": None,
                 "reply_markup": None,
             }, None
@@ -951,8 +960,7 @@ async def _handle_skip(chat_id):
             await set_queue_direct(chat_id, remaining)
 
     nxt_mention = nxt.get("requester_mention") or requester_mention
-    nxt.setdefault("loop_mode", now.get("loop_mode", "off"))
-    nxt.setdefault("shuffle", now.get("shuffle", False))
+    nxt.update(loop_mode=loop_mode, shuffle=shuffle)
     await set_now_playing(chat_id, nxt)
 
     await set_paused(chat_id, False)
@@ -999,18 +1007,21 @@ async def _handle_skip(chat_id):
     return {
         "photo": nxt.get("thumbnail") or THUMB,
         "caption": caption,
-        "reply_markup": _build_playback_markup(nxt, chat_id),
+        "reply_markup": _build_playback_markup(nxt),
     }, None
 
 
 async def _reply_with_track(message, track_message):
-    if track_message.get("photo") is not None:
+    if track_message.get("photo"):
         try:
-            return await message.reply_photo(**track_message)
+            return await message.reply_photo(**track_message, parse_mode=ParseMode.HTML)
         except (RPCError, OSError):
             pass
     return await message.reply_text(
-        track_message.get("caption", ""), reply_markup=track_message.get("reply_markup")
+        track_message.get("caption", ""),
+        reply_markup=track_message.get("reply_markup"),
+        parse_mode=ParseMode.HTML,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
 
 
@@ -1064,7 +1075,7 @@ async def loop_cb(client, query):
     if now:
         now["loop_mode"] = next_mode
         await set_now_playing(chat_id, now)
-        await _safe_edit_reply_markup(query.message, _build_playback_markup(now, chat_id))
+        await _refresh_player(chat_id)
     await query.answer(tr("music.loop", next_mode=next_mode), show_alert=False)
 
 
@@ -1081,7 +1092,7 @@ async def shuffle_cb(client, query):
     if now:
         now["shuffle"] = new
         await set_now_playing(chat_id, now)
-        await _safe_edit_reply_markup(query.message, _build_playback_markup(now, chat_id))
+        await _refresh_player(chat_id)
     await query.answer(tr("music.shuffle", enabled="on" if new else "off"), show_alert=False)
 
 
@@ -1275,18 +1286,10 @@ async def now_cmd(client: Client, message: Message):
     await _delete_old_playback_message(chat_id)
     mention = now.get("requester_mention")
     caption = _build_caption(now, mention, tr("music.now_playing"))
-    markup = _build_playback_markup(now, chat_id)
-    try:
-        sent = await message.reply_photo(
-            photo=now.get("thumbnail", THUMB),
-            caption=caption,
-            reply_markup=markup,
-        )
-    except (RPCError, OSError):
-        sent = await message.reply_text(
-            text=caption,
-            reply_markup=markup,
-        )
+    markup = _build_playback_markup(now, paused=await get_paused(chat_id))
+    sent = await _reply_with_track(
+        message, {"photo": now.get("thumbnail"), "caption": caption, "reply_markup": markup}
+    )
     await set_playback_message_id(chat_id, sent.id)
 
 
@@ -1303,21 +1306,18 @@ async def queue_cmd(client: Client, message: Message):
 
     lines = []
     for i, track in enumerate(q, start=1):
-        title = html.escape(str(track.get("title") or "Unknown"), quote=False)
-        title = title.replace("\r", " ").replace("\n", " ")
-        raw_url = str(track.get("webpage_url") or "")
-        url = html.escape(raw_url, quote=True)
-        dur = html.escape(_fmt_duration(track.get("duration")), quote=False)
-        display_title = f'<a href="{url}">{title}</a>' if raw_url.startswith("http") else title
         lines.append(
             tr(
                 "music.queue_cmd_position_title_duration",
                 position=i,
-                title=display_title,
-                duration=dur,
+                title=_track_link(track, 40),
+                duration=_fmt_duration(track.get("duration")),
             )
         )
-    text = tr("music.queue_queue_cmd") + "\n".join(lines) + "</blockquote>"
+    body = "\n".join(lines)
+    if len(lines) > 5:
+        body = f"<blockquote expandable>{body}</blockquote>"
+    text = tr("music.queue_queue_cmd") + body
 
     await message.reply_text(
         text,
@@ -1377,6 +1377,7 @@ async def loop_cmd(client: Client, message: Message):
     if now:
         now["loop_mode"] = mode
         await set_now_playing(chat_id, now)
+        await _refresh_player(chat_id)
     await message.reply_text(tr("music.loop_mode_set", mode=mode))
 
 
@@ -1396,6 +1397,7 @@ async def shuffle_cmd(client: Client, message: Message):
     if now:
         now["shuffle"] = mode
         await set_now_playing(chat_id, now)
+        await _refresh_player(chat_id)
     await message.reply_text(tr("music.shuffle_set", enabled="on" if mode else "off"))
 
 

@@ -1,6 +1,6 @@
 import asyncio
 import os
-import re
+import secrets
 import time
 from urllib.parse import urlparse
 
@@ -10,6 +10,7 @@ from pyrogram import Client, filters
 from pyrogram.enums import ButtonStyle, ChatType
 from pyrogram.errors import (
     MessageNotModified,
+    PeerIdInvalid,
     RPCError,
 )
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, User
@@ -21,6 +22,7 @@ from Emilia.database.common import atomic_upsert
 from Emilia.locales import tr
 from Emilia.services.clone_runtime import clone_manager
 from Emilia.services.clones import get_clone_info_by_bot_id
+from Emilia.services.managed_bots import bot_endpoint, bot_info, configure_bot
 from Emilia.services.telegram_jobs import enqueue
 from Emilia.utils import http
 from Emilia.utils.command_help import reply_usage
@@ -43,7 +45,7 @@ async def validate_token(token: str):
     try:
         # Check the token without creating a fresh MTProto authorization.
         response = await http.get(
-            f"https://api.telegram.org/bot{token}/getMe",
+            bot_endpoint(token, "getMe"),
             timeout=Config.CLONE_START_TIMEOUT,
             retries=1,
             public_only=False,
@@ -77,11 +79,13 @@ async def delete_clone_by_bot_id(bot_id: int, *, owner_id=None) -> bool:
     return await delete_clone(bot_id, owner_id=owner_id)
 
 
-async def clone(owner_id, token, bot_id, *, restart=False):
+async def clone(owner_id, token, bot_id, *, restart=False, managed=False):
     from Emilia.services.clones import register_clone
 
-    result = await register_clone(owner_id, token, bot_id, validate_token, restart=restart)
-    if result[0] == "invalid":
+    result = await register_clone(
+        owner_id, token, bot_id, validate_token, restart=restart, managed=managed
+    )
+    if result[0] == "invalid" and not managed:
         doc = await clone_db.find_one_and_update(
             {
                 "_id": bot_id,
@@ -110,7 +114,7 @@ async def clone_start_up():
         if not doc.get("token") or not doc.get("owner_id"):
             return
         async with sem:
-            await clone(doc["owner_id"], doc["token"], doc["_id"])
+            await start_saved_clone(pgram, doc)
 
     batch = []
     async for doc in clone_db.find({"status": {"$nin": ["dead", "deleting"]}}):
@@ -133,58 +137,181 @@ async def clone_health_loop():
                 entry = clone_manager.clones.get(doc["_id"])
                 if entry and entry["client"].is_connected:
                     continue
-                await clone(doc["owner_id"], doc["token"], doc["_id"])
+                await start_saved_clone(pgram, doc)
         except Exception:
             LOGGER.exception("Clone health check failed")
 
 
+async def start_saved_clone(client, doc, *, restart=False):
+    stored = doc["token"]
+    managed = stored.startswith("managed:")
+    if managed:
+        try:
+            try:
+                token = await client.get_managed_bot_token(doc["_id"])
+            except PeerIdInvalid:
+                if not doc.get("bot_username"):
+                    raise
+                token = await client.get_managed_bot_token(doc["bot_username"])
+        except (RPCError, OSError, ValueError) as exc:
+            LOGGER.warning("Managed bot %s unavailable: %s", doc["_id"], type(exc).__name__)
+            return "error", None, None
+    else:
+        token = stored
+    return await clone(doc["owner_id"], token, doc["_id"], restart=restart, managed=managed)
+
+
+def retry_button(bot_id):
+    return InlineKeyboardButton(
+        "Start bot", callback_data=f"hostbot_{bot_id}", style=ButtonStyle.PRIMARY
+    )
+
+
+@Client.on_managed_bot()
+async def managed_bot_update(client, update):
+    if getattr(client, "is_clone", False) or not update.user or not update.bot:
+        return
+    user, bot = update.user, update.bot
+    if user.is_bot or not bot.is_bot or bot.id == client.me.id:
+        return
+    existing = await clone_db.find_one({"_id": bot.id})
+    if existing:
+        if existing["owner_id"] != user.id or existing.get("status") == "deleting":
+            return
+        if existing["token"].startswith("managed:"):
+            # Telegram also sends this update on rotation. Re-fetch instead of trusting
+            # callback data, and let register_clone skip duplicate client starts.
+            result, _, _ = await start_saved_clone(client, existing)
+            if result == "success":
+                return
+    # Only this authenticated Telegram update may associate a pending bot with an owner.
+    await atomic_upsert(
+        db.clone_requests,
+        {"_id": bot.id},
+        {"$set": {"owner_id": user.id, "username": bot.username, "updated_at": time.time()}},
+    )
+    try:
+        await client.send_message(
+            user.id,
+            f"**@{bot.username}**\n\nReady to run on Emilia’s shared hosting. Music stays on the main bot.",
+            reply_markup=InlineKeyboardMarkup([[retry_button(bot.id)]]),
+        )
+    except (RPCError, OSError) as exc:
+        LOGGER.info("Owner can resume managed bot %s via /clone: %s", bot.id, type(exc).__name__)
+
+
+async def capacity_message(owner_id):
+    if owner_id in {*Config.DEV_USERS, Config.OWNER_ID}:
+        return None
+    if await clone_db.count_documents({}) >= Config.CLONE_LIMIT:
+        return "Hosting is full right now. Try again later.", None
+    balance = await clone_slots.find_one({"_id": owner_id})
+    if await clone_db.count_documents({"owner_id": owner_id}) < Config.CLONES_PER_USER + max(
+        0, int((balance or {}).get("extra", 0))
+    ):
+        return None
+    rows = [[InlineKeyboardButton("My bots", callback_data="mybots_list")]]
+    if Config.CLONE_PREMIUM_ENABLED:
+        rows.insert(
+            0,
+            [
+                InlineKeyboardButton(
+                    f"Add a slot for {Config.CLONE_PREMIUM_STARS} ⭐", callback_data="clonepay"
+                )
+            ],
+        )
+    return "All your slots are in use. Remove a bot to free one.", InlineKeyboardMarkup(rows)
+
+
 @command("clone", chat_scope="private", rate_limit=Config.RATE_LIMIT_HEAVY)
 async def clone_bot(client, message):
+    if len(message.text.split(None, 1)) > 1:
+        try:
+            await message.delete()
+        except (RPCError, OSError):
+            LOGGER.warning("Could not delete a possible credential")
+        return await client.send_message(
+            message.chat.id,
+            "Never send a bot token in chat. If you shared one, revoke it in @BotFather. Then use /clone on its own.",
+        )
     if getattr(client, "is_clone", False):
         return await message.reply_text(tr("clone.create_clones_through_the_main_bot"))
-    parts = message.text.split(None, 1)
-    if len(parts) < 2:
-        return await reply_usage(message)
-    token = parts[1].strip()
-    try:
-        await message.delete()
-    except (RPCError, OSError):
-        LOGGER.warning("Could not delete a submitted token message")
-    if not re.fullmatch(r"[0-9]{5,15}:[A-Za-z0-9_-]{20,}", token):
-        return await client.send_message(message.chat.id, tr("clone.invalid_bot_token"))
-    bot_id = int(token.split(":", 1)[0])
-    wait = await client.send_message(
-        message.chat.id, tr("clone.validating_token_and_starting_your_clone")
+    owner_id = message.from_user.id
+    pending = await db.clone_requests.find_one({"owner_id": owner_id}, sort=[("updated_at", -1)])
+    if not pending or not await clone_db.find_one({"_id": pending["_id"], "owner_id": owner_id}):
+        capacity = await capacity_message(owner_id)
+        if capacity:
+            return await message.reply_text(capacity[0], reply_markup=capacity[1])
+    rows = []
+    if pending:
+        text = f"**@{pending['username']}**\n\nReady to start on Emilia’s shared hosting."
+        rows.append([retry_button(pending["_id"])])
+    elif client.me.can_manage_bots or (await bot_info(client.bot_token)).get("can_manage_bots"):
+        text = "**Your own Emilia**\n\nChoose a name in Telegram, then come back to start your bot. No token needed."
+    else:
+        return await message.reply_text(
+            "New bots are paused. The operator can enable Bot Management Mode in @BotFather. Existing bots are in /mybots."
+        )
+    link = f"https://t.me/newbot/{client.me.username}/Emilia_{secrets.token_hex(4)}Bot?name=Emilia"
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "Create a bot", url=link, style=None if pending else ButtonStyle.PRIMARY
+            ),
+            InlineKeyboardButton("My bots", callback_data="mybots_list"),
+        ]
     )
-    result, username, _ = await clone(message.from_user.id, token, bot_id)
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
+
+
+@callbackquery(
+    pattern=r"^hostbot_\d+$",
+    access=CallbackAccess(user_id=lambda client, query: query.message.chat.id),
+)
+async def host_bot(client, query):
+    owner_id = query.from_user.id
+    bot_id = int(query.data.split("_")[1])
+    if getattr(client, "is_clone", False) or query.message.chat.type != ChatType.PRIVATE:
+        return await query.answer(tr("clone.not_your_button"), show_alert=True)
+    request = await db.clone_requests.find_one({"_id": bot_id, "owner_id": owner_id})
+    if not request:
+        return await query.answer("Use /clone to see your latest bot.", show_alert=True)
+    await query.answer("Starting…")
+    result, username, _ = await start_saved_clone(
+        client,
+        {
+            "_id": bot_id,
+            "owner_id": owner_id,
+            "token": "managed:pending",
+            "bot_username": request["username"],
+        },
+    )
     if result == "success":
-        keyboard = InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton(tr("clone.manage_my_bots"), callback_data="mybots_list")],
+        await db.clone_requests.delete_one({"_id": bot_id, "owner_id": owner_id})
+        return await query.message.edit_text(
+            tr("clone.live", username=username),
+            reply_markup=InlineKeyboardMarkup(
                 [
-                    InlineKeyboardButton(
-                        tr("clone.add_to_a_group"),
-                        url=f"https://t.me/{username}?startgroup=true",
-                    )
-                ],
-            ]
+                    [
+                        InlineKeyboardButton(
+                            "Add to group",
+                            url=f"https://t.me/{username}?startgroup=true",
+                            style=ButtonStyle.PRIMARY,
+                        ),
+                        InlineKeyboardButton("Manage", callback_data=f"mybots_{bot_id}"),
+                    ]
+                ]
+            ),
         )
-        return await wait.edit_text(tr("clone.live", username=username), reply_markup=keyboard)
-    errors = {
-        "owned": tr("clone.bot_belongs_another_clone_owner"),
-        "busy": tr("clone.clone_being_managed_another_instance_try_again_shortly"),
-        "limit": tr("clone.clone_limit_has_reached_delete_existing_clone_unlock"),
-        "invalid": tr("clone.telegram_rejected_token_generate_new_token_botfather"),
-    }
-    text = errors.get(result, tr("clone.clone_could_not_start_please_try_again"))
-    keyboard = (
-        InlineKeyboardMarkup(
-            [[InlineKeyboardButton(tr("clone.unlock_another_slot"), callback_data="clonepay")]]
-        )
-        if result == "limit" and Config.CLONE_PREMIUM_ENABLED
-        else None
+    capacity = await capacity_message(owner_id) if result == "limit" else None
+    text, keyboard = capacity or (
+        "I couldn’t start this bot. Check access in @BotFather and try again.",
+        InlineKeyboardMarkup([[retry_button(bot_id)]]),
     )
-    await wait.edit_text(text, reply_markup=keyboard)
+    try:
+        await query.message.edit_text(text, reply_markup=keyboard)
+    except MessageNotModified:
+        return
 
 
 @command("deleteclone", chat_scope="private")
@@ -201,8 +328,7 @@ async def delete_cloned(client, message):
         [
             InlineKeyboardButton(
                 tr("clone.delete", bot_username=d.get("bot_username")),
-                callback_data=f"delclone_{d['_id']}",
-                style=ButtonStyle.DANGER,
+                callback_data=f"cbot_del_{d['_id']}",
             )
         ]
         for d in docs
@@ -212,7 +338,6 @@ async def delete_cloned(client, message):
             InlineKeyboardButton(
                 tr("buttons.cancel"),
                 callback_data="delclone_cancel",
-                style=ButtonStyle.DANGER,
             )
         ]
     )
@@ -232,6 +357,7 @@ async def delclone_callback(client, query):
         return await query.answer(tr("clone.not_your_button"), show_alert=True)
     data = query.data
     if data == "delclone_cancel":
+        await query.answer()
         return await query.message.edit_text(tr("clone.cancelled"))
 
     try:
@@ -244,8 +370,9 @@ async def delclone_callback(client, query):
         return await query.answer(tr("clone.not_your_button"), show_alert=True)
 
     username = doc.get("bot_username")
+    await query.answer()
     if not await delete_clone_by_bot_id(bot_id, owner_id=query.from_user.id):
-        return await query.answer(tr("clone.invalid_selection"), show_alert=True)
+        return await query.message.edit_text(tr("clone.invalid_selection"))
     await query.message.edit_text(
         tr("clone.clone_deleted_bot_stopped_removed_from_our_servers", username=username)
     )
@@ -292,30 +419,17 @@ async def render_bot_panel(bot_id):
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
-                    tr("clone.restart"),
-                    callback_data=f"cbot_restart_{bot_id}",
-                    style=ButtonStyle.PRIMARY,
-                ),
-                InlineKeyboardButton(
-                    tr("buttons.delete"),
-                    callback_data=f"cbot_del_{bot_id}",
-                    style=ButtonStyle.DANGER,
-                ),
+                InlineKeyboardButton("Health", callback_data=f"cbot_health_{bot_id}"),
+                InlineKeyboardButton(tr("clone.restart"), callback_data=f"cbot_restart_{bot_id}"),
             ],
             [
-                InlineKeyboardButton(
-                    tr("clone.start_pic"),
-                    callback_data=f"cbot_pic_{bot_id}",
-                    style=ButtonStyle.PRIMARY,
-                ),
-                InlineKeyboardButton(
-                    tr("clone.broadcast_help"),
-                    callback_data=f"cbot_bc_{bot_id}",
-                    style=ButtonStyle.PRIMARY,
-                ),
+                InlineKeyboardButton(tr("clone.start_pic"), callback_data=f"cbot_pic_{bot_id}"),
+                InlineKeyboardButton(tr("clone.broadcast_help"), callback_data=f"cbot_bc_{bot_id}"),
             ],
-            [InlineKeyboardButton(tr("clone.all_bots"), callback_data="mybots_list")],
+            [
+                InlineKeyboardButton(tr("clone.all_bots"), callback_data="mybots_list"),
+                InlineKeyboardButton(tr("buttons.delete"), callback_data=f"cbot_del_{bot_id}"),
+            ],
         ]
     )
     return text, keyboard
@@ -385,28 +499,63 @@ async def cbot_callback(client, query):
 
     username = doc.get("bot_username")
 
+    if action in {"health", "groups"}:
+        await query.answer()
+        entry = clone_manager.clones.get(bot_id)
+        token = entry and entry["bot_token"]
+        rows = []
+        info = await bot_info(token) if token else {}
+        if info.get("id") != bot_id:
+            text = "I couldn’t reach this bot. Try restarting it."
+        else:
+            if action == "groups" and not info.get("can_join_groups"):
+                if await configure_bot(token, can_join_groups=True):
+                    info["can_join_groups"] = True
+            groups = info.get("can_join_groups")
+            text = (
+                f"**@{username} status**\n\n"
+                f"Groups: {'On' if groups else 'Off'}\n"
+                f"Privacy mode: {'Off' if info.get('can_read_all_group_messages') else 'On'}\n"
+                f"Inline mode: {'On' if info.get('supports_inline_queries') else 'Off'}\n"
+                f"Guardian: {'On' if info.get('supports_join_request_queries') else 'Off'}"
+            )
+            if not groups:
+                rows.append(
+                    [InlineKeyboardButton("Allow groups", callback_data=f"cbot_groups_{bot_id}")]
+                )
+                if action == "groups":
+                    text += "\nCheck group access in @BotFather."
+        rows.append([InlineKeyboardButton("Back", callback_data=f"mybots_{bot_id}")])
+        try:
+            return await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(rows))
+        except MessageNotModified:
+            return
+
     if action == "restart":
         await query.answer(tr("clone.restarting"))
-        await clone(doc["owner_id"], doc["token"], bot_id, restart=True)
+        result, _, _ = await start_saved_clone(client, doc, restart=True)
         text, keyboard = await render_bot_panel(bot_id)
+        if not text:
+            return await query.message.edit_text("This bot is no longer hosted.")
+        if result != "success":
+            text += "\n\nRestart failed. Check access in @BotFather."
         try:
             return await query.message.edit_text(text, reply_markup=keyboard)
         except MessageNotModified:
-            pass
+            return
 
     if action == "del":
         keyboard = InlineKeyboardMarkup(
             [
                 [
                     InlineKeyboardButton(
-                        tr("buttons.yes"),
+                        "Remove bot",
                         callback_data=f"delclone_{bot_id}",
-                        style=ButtonStyle.SUCCESS,
+                        style=ButtonStyle.DANGER,
                     ),
                     InlineKeyboardButton(
                         tr("buttons.back"),
                         callback_data=f"mybots_{bot_id}",
-                        style=ButtonStyle.PRIMARY,
                     ),
                 ]
             ]
@@ -429,7 +578,6 @@ async def cbot_callback(client, query):
                     InlineKeyboardButton(
                         tr("buttons.cancel"),
                         callback_data=f"cbot_piccancel_{bot_id}",
-                        style=ButtonStyle.DANGER,
                     )
                 ]
             ]
@@ -456,7 +604,6 @@ async def cbot_callback(client, query):
                     InlineKeyboardButton(
                         tr("buttons.back"),
                         callback_data=f"mybots_{bot_id}",
-                        style=ButtonStyle.PRIMARY,
                     )
                 ]
             ]
@@ -647,6 +794,13 @@ async def broadcast(client, message):
 
     mode = args[1].lower()
     reply = message.reply_to_message
+    if reply.rich_message:
+        from Emilia.utils.rich_content import snapshot
+
+        try:
+            snapshot(reply.rich_message)
+        except ValueError:
+            return await message.reply_text(tr("notes.unsupported_article"))
 
     if mode == "-all":
         n = await db.users.count_documents({"bot_ids": bot_id}) + await db.chats.count_documents(
@@ -713,12 +867,17 @@ async def clone_status(client, message):
     await message.reply_text(status_msg)
 
 
-@callbackquery(pattern="clonepay", access=CallbackAccess(public=True))
+@callbackquery(
+    pattern="^clonepay$", access=CallbackAccess(user_id=lambda client, query: query.message.chat.id)
+)
 async def clone_pay_callback(client, query):
     if getattr(client, "is_clone", False) or not Config.CLONE_PREMIUM_ENABLED:
         return await query.answer(tr("clone.extra_slots_are_unavailable"), show_alert=True)
     from Emilia.services.clone_payments import create_invoice
 
+    if await clone_db.count_documents({}) >= Config.CLONE_LIMIT:
+        return await query.answer("Hosting is full. Try again later.", show_alert=True)
+    await query.answer()
     payload = await create_invoice(query.from_user.id, Config.CLONE_PREMIUM_STARS)
     await client.send_invoice(
         chat_id=query.from_user.id,
@@ -728,7 +887,11 @@ async def clone_pay_callback(client, query):
         currency="XTR",
         prices=[LabeledPrice(label="1 slot", amount=Config.CLONE_PREMIUM_STARS)],
     )
-    await query.answer()
+
+
+@command("paysupport", chat_scope="private")
+async def pay_support(client, message):
+    await message.reply_text(tr("clone.slot_help"))
 
 
 @Client.on_pre_checkout_query()
@@ -737,12 +900,16 @@ async def clone_pre_checkout(client, pre_checkout_query):
         return
     from Emilia.services.clone_payments import validate_invoice
 
-    valid = Config.CLONE_PREMIUM_ENABLED and await validate_invoice(
-        pre_checkout_query.invoice_payload,
-        pre_checkout_query.from_user.id,
-        pre_checkout_query.currency,
-        pre_checkout_query.total_amount,
-        checkout=True,
+    valid = (
+        Config.CLONE_PREMIUM_ENABLED
+        and await clone_db.count_documents({}) < Config.CLONE_LIMIT
+        and await validate_invoice(
+            pre_checkout_query.invoice_payload,
+            pre_checkout_query.from_user.id,
+            pre_checkout_query.currency,
+            pre_checkout_query.total_amount,
+            checkout=True,
+        )
     )
     await pre_checkout_query.answer(
         ok=bool(valid),

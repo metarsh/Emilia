@@ -38,6 +38,18 @@ async def reply_usage(message, func=None):
     func = func or COMMAND_HELP.get()
     if func is None:
         raise ValueError("reply_usage requires a registered command or an explicit handler")
+    if message.chat.id < 0:
+        from html import escape
+
+        from pyrogram.enums import ParseMode
+
+        from Emilia.ui.personal import personal_reply
+
+        return await personal_reply(
+            message,
+            f"<b>{escape(func.description)}</b>\n\n<code>{escape(func.usage)}</code>\nTry <code>{escape(func.example)}</code>",
+            parse_mode=ParseMode.HTML,
+        )
     from Emilia.locales.help import HelpPage
     from Emilia.utils.help_rendering import show_help_page
 

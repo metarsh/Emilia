@@ -16,7 +16,7 @@ def GetWelcomeMessage(message, *, use_inline_text=False):
 
     source = message.reply_to_message or message
     for kind in SavedMessageType:
-        if kind is SavedMessageType.text:
+        if kind in (SavedMessageType.text, SavedMessageType.rich_message):
             continue
         media = getattr(source, kind.name, None)
         if media is not None:

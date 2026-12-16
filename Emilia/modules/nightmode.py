@@ -1,5 +1,4 @@
 from pyrogram import Client, filters
-from pyrogram.enums import ButtonStyle
 from pyrogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -27,7 +26,6 @@ buttons = InlineKeyboardMarkup(
             InlineKeyboardButton(
                 tr("nightmode.enable_nightmode"),
                 callback_data="add_night",
-                style=ButtonStyle.SUCCESS,
             ),
             InlineKeyboardButton(tr("nightmode.disable_nightmode"), callback_data="rm_night"),
         ]
@@ -88,8 +86,7 @@ async def nightcb(app: Client, query: CallbackQuery):
                 await _restore_night_permissions(app, check_night)
             await nightmode_on(chat_id, bot_id(app), departure=departure)
             await query.answer()
-            await query.message.reply(tr("nightmode.enabled_nightmode_for_this_chat"))
-            await query.message.delete()
+            await query.message.edit_text(tr("nightmode.enabled_nightmode_for_this_chat"))
         elif data == "rm_night":
             if not check_night:
                 return await query.answer(
@@ -104,5 +101,4 @@ async def nightcb(app: Client, query: CallbackQuery):
                 await _restore_night_permissions(app, check_night)
             await nightmode_off(chat_id)
             await query.answer()
-            await query.message.reply(tr("nightmode.disabled_nightmode_for_this_chat"))
-            await query.message.delete()
+            await query.message.edit_text(tr("nightmode.disabled_nightmode_for_this_chat"))

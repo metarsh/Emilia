@@ -1,18 +1,16 @@
 from urllib.parse import urlsplit
 
-from pyrogram.enums import MessageEntityType
 from urlextract import URLExtract
+
+from Emilia.utils.content_scan import scan_content
 
 _URL_EXTRACTOR = URLExtract()
 
 
 def extract_message_urls(message) -> list[str]:
-    urls = _URL_EXTRACTOR.find_urls(message.text or message.caption or "")
-    urls.extend(
-        entity.url
-        for entity in (*(message.entities or []), *(message.caption_entities or []))
-        if entity.type == MessageEntityType.TEXT_LINK and entity.url
-    )
+    data = scan_content(message)
+    urls = _URL_EXTRACTOR.find_urls("\n".join(data.texts))
+    urls.extend(data.links)
     return list(dict.fromkeys(urls))
 
 
@@ -39,7 +37,10 @@ def sender_is_allowlisted(sender, entries) -> bool:
 
 
 def normalize_allowlist_url(value: str) -> str:
-    parsed = urlsplit(value if "://" in value else f"//{value}")
+    try:
+        parsed = urlsplit(value if "://" in value else f"//{value}")
+    except ValueError:
+        return value
     host = parsed.netloc.lower().removeprefix("www.")
     result = host + parsed.path
     if parsed.query:

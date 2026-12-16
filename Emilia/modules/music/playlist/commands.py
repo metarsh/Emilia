@@ -2,8 +2,9 @@ import asyncio
 from functools import partial
 
 from pyrogram import Client, filters
-from pyrogram.errors import MessageNotModified, RPCError
-from pyrogram.types import CallbackQuery, Message
+from pyrogram.enums import ParseMode
+from pyrogram.errors import BadRequest, Forbidden, MessageNotModified, RPCError
+from pyrogram.types import CallbackQuery, EphemeralMessageParameters, Message
 
 from Emilia.application import LOGGER, pgram
 from Emilia.config import Config
@@ -35,6 +36,9 @@ from Emilia.services.playlist_prompts import (
     _stash_track,
     _stashed_track,
 )
+from Emilia.ui.message import Screen
+from Emilia.ui.personal import attach_recipient, is_panel, personal_reply, send_for_panel
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.errors import report_error
@@ -47,7 +51,9 @@ from Emilia.utils.tasks import spawn
 
 async def send_menu(message: Message, text: str, markup=None) -> Message:
     """Reply with a menu and record who it belongs to, so nobody else can drive it."""
-    sent = await message.reply_text(text, reply_markup=markup)
+    sent = await personal_reply(message, text, reply_markup=markup, start="playlists")
+    if not sent or (message.chat.id < 0 and not is_panel(sent)):
+        return sent
     actor_id, _ = message_actor(message)
     await remember_menu(sent, actor_id)
     return sent
@@ -81,13 +87,57 @@ async def _load_editable(query: CallbackQuery, pid: str):
 
 async def _edit(query: CallbackQuery, text: str, markup=None):
     if not await CallbackAccess().allows(query._client, query, notify=False):
-        sent = await query.message.reply_text(text, reply_markup=markup)
-        await remember_menu(sent, query.from_user.id, client=query._client)
+        sent = await send_for_panel(
+            query.message,
+            text,
+            fallback_user=query.from_user,
+            client=query._client,
+            reply_markup=markup,
+        )
+        if sent:
+            await remember_menu(sent, query.from_user.id, client=query._client)
         return sent
+    if is_panel(query.message):
+        return await Screen(text, markup, parse_mode=ParseMode.DEFAULT).edit(query.message)
     try:
         await query.edit_message_text(text, reply_markup=markup)
     except MessageNotModified:
         pass
+
+
+async def _deliver_panel_reply(
+    client,
+    query: CallbackQuery,
+    payload,
+    *,
+    method="send_message",
+    **options,
+):
+    """Reply ephemerally on private panels, falling back to DM if blocked."""
+    if not is_panel(query.message):
+        return await send_for_panel(
+            query.message,
+            payload,
+            method=method,
+            fallback_user=query.from_user,
+            client=client,
+            **options,
+        )
+    try:
+        return await send_for_panel(
+            query.message,
+            payload,
+            method=method,
+            fallback_user=query.from_user,
+            client=client,
+            **options,
+        )
+    except (BadRequest, Forbidden):
+        try:
+            return await getattr(client, method)(query.from_user.id, payload, **options)
+        except RPCError:
+            await query.answer(tr("permissions.open_emilia_in_private"), show_alert=True)
+            return None
 
 
 async def _refresh_if_owner(query: CallbackQuery, pid: str) -> None:
@@ -200,14 +250,37 @@ _DEBOUNCED = frozenset({"qr", "play", "enqueue", "fork"})
 
 
 async def _h_root(client, query, pid, arg):
-    in_group = query.message.chat.type.name != "PRIVATE" if query.message else False
+    in_group = query.message.chat.type in GROUP_CHAT_TYPES if query.message else False
     text, markup = ui.render_root(query.from_user.id, in_group=in_group)
 
     if arg == "new" and query.message:
         await query.answer()
         await plcore.remember_group(query.from_user.id, query.message.chat.id)
-        sent = await query.message.reply_text(text, reply_markup=markup)
-        return await remember_menu(sent, query.from_user.id)
+        if in_group:
+            thread_id = getattr(query.message, "message_thread_id", None)
+            kwargs = {"reply_markup": markup}
+            if thread_id:
+                kwargs["message_thread_id"] = thread_id
+            try:
+                sent = await client.send_message(
+                    query.message.chat.id,
+                    text,
+                    ephemeral_message_parameters=EphemeralMessageParameters(
+                        receiver_user_id=query.from_user.id
+                    ),
+                    **kwargs,
+                )
+            except (BadRequest, Forbidden):
+                try:
+                    sent = await client.send_message(query.from_user.id, text, reply_markup=markup)
+                except RPCError:
+                    return None
+        else:
+            sent = await query.message.reply_text(text, reply_markup=markup)
+        if sent:
+            sent = attach_recipient(sent, query.from_user.id)
+            await remember_menu(sent, query.from_user.id, client=client)
+        return
 
     await _edit(query, text, markup)
     await query.answer()
@@ -332,7 +405,11 @@ async def _h_fork(client, query, pid, arg):
 
     new_id = await plcore.fork_playlist(pid, user_id)
     if not new_id:
-        return await query.message.reply_text(tr("playlist.commands.could_not_fork_that_playlist"))
+        return await _deliver_panel_reply(
+            client,
+            query,
+            tr("playlist.commands.could_not_fork_that_playlist"),
+        )
 
     await query.answer(tr("playlist.commands.forked_into_your_library"))
     forked = await db.get_playlist(new_id)
@@ -341,9 +418,15 @@ async def _h_fork(client, query, pid, arg):
 
 
 async def _say(client, query, chat_id: int, text: str):
-    if query.message and query.message.chat.id == chat_id:
+    if query.message and query.message.chat.id == chat_id and not is_panel(query.message):
         return await query.message.reply_text(text)
-    return await client.send_message(chat_id, text)
+    thread_id = (
+        getattr(query.message, "message_thread_id", None)
+        if query.message and query.message.chat.id == chat_id
+        else None
+    )
+    kwargs = {"message_thread_id": thread_id} if thread_id else {}
+    return await client.send_message(chat_id, text, **kwargs)
 
 
 async def _resolve_target_chat(query):
@@ -515,10 +598,17 @@ async def _h_qr(client, query, pid, arg):
     await query.answer(tr("playlist.commands.generating"))
     png = await asyncio.to_thread(generate_qr, pid, pl.get("title", ""))
     if not png:
-        return await query.message.reply_text(tr("playlist.commands.could_not_build_that_qr_code"))
+        return await _deliver_panel_reply(
+            client,
+            query,
+            tr("playlist.commands.could_not_build_that_qr_code"),
+        )
 
-    await query.message.reply_photo(
+    await _deliver_panel_reply(
+        client,
+        query,
         png,
+        method="send_photo",
         caption=(
             tr(
                 "playlist.commands.scan_open_playlist",
@@ -547,12 +637,17 @@ async def _h_export(client, query, pid, arg):
     await query.answer(tr("playlist.commands.building_your_file"))
     doc, error = await export_playlist(pid, arg)
     if error:
-        return await query.message.reply_text(
-            tr("playlist.commands.playlist_redirect_error", error=error)
+        return await _deliver_panel_reply(
+            client,
+            query,
+            tr("playlist.commands.playlist_redirect_error", error=error),
         )
 
-    await query.message.reply_document(
+    await _deliver_panel_reply(
+        client,
+        query,
         doc,
+        method="send_document",
         caption=tr("playlist.commands.export", title=pl.get("title", "Untitled"), arg=arg.upper()),
     )
 

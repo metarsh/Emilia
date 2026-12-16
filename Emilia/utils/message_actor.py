@@ -1,7 +1,8 @@
 import html
 
-from pyrogram.enums import ChatType
 from pyrogram.types import CallbackQuery
+
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES
 
 
 def sender_entity(message):
@@ -13,10 +14,10 @@ def is_anonymous_admin(message) -> bool:
     sender = getattr(message, "sender_chat", None)
     return bool(
         chat
-        and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+        and chat.type in GROUP_CHAT_TYPES
         and sender
         and sender.id == chat.id
-        and sender.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+        and sender.type in GROUP_CHAT_TYPES
     )
 
 

@@ -1,4 +1,5 @@
 +++
+button = "Requests"
 title = "Join requests"
 children = ["captcha"]
 +++
@@ -20,6 +21,8 @@ Replace `<...>` with required input; `[...]` is optional. Do not type those brac
 - `antispam`: Check federation bans and the anti-spam system before approving.
 - `rules`: Run the same checks, then ask the user to accept the rules.
 - `captcha`: Run the same checks, then ask the user to solve a CAPTCHA in private.
+
+Assign me as Guardian to open puzzles and rules in the mini app.
 
 **Examples:**
 

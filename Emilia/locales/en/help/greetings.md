@@ -13,14 +13,18 @@ Replace `<...>` with required input; `[...]` is optional. Do not type those brac
 
 **Admin commands:**
 
-- `/welcome [on|off|noformat]`: Preview the welcome, turn it on or off, or use `noformat` to see the saved text without formatting.
+- `/welcome [on|off|public|private|both|noformat]`: Preview the welcome, turn it on or off, or use `noformat` to see the saved text without formatting.
 - `/goodbye [on|off]`: Preview the goodbye or turn it on or off.
 - `/setwelcome [text]`: Save a welcome using text after the command or content you reply to.
+- `/setprivatewelcome [text]`: Save a separate private welcome. Otherwise I use the public version.
+- `/resetprivatewelcome`: Use the public welcome for both audiences.
 - `/resetwelcome`: Restore the default welcome.
 - `/setgoodbye [text]`: Save a goodbye using text after the command or content you reply to.
 - `/resetgoodbye`: Restore the default goodbye.
 - `/cleanservice [on|off]`: View or change whether join, leave, and other service messages are deleted.
 - `/cleanwelcome [on|off]`: View or change whether old greeting messages are deleted.
+
+Give me the Welcome Messages right for private delivery.
 
 **Examples:**
 

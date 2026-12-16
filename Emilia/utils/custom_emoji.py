@@ -1,6 +1,6 @@
 from collections.abc import Iterable
 
-from pyrogram.enums import MessageEntityType
+from Emilia.utils.content_scan import scan_content
 
 EMOJIPACK_PREFIX = "emojipack:"
 
@@ -29,18 +29,7 @@ def is_emojipack_token(value: str) -> bool:
 
 
 def extract_custom_emoji_ids_from_message(message) -> list[int]:
-    ids = []
-    for attr in ("entities", "caption_entities"):
-        for entity in getattr(message, attr, None) or []:
-            entity_type = getattr(entity, "type", None)
-            if entity_type == MessageEntityType.CUSTOM_EMOJI:
-                custom_emoji_id = getattr(entity, "custom_emoji_id", None)
-                if custom_emoji_id:
-                    try:
-                        ids.append(int(custom_emoji_id))
-                    except (TypeError, ValueError):
-                        pass
-    return list(dict.fromkeys(ids))
+    return list(dict.fromkeys(scan_content(message).emoji))
 
 
 async def get_pack_names_for_custom_emoji_ids(client, custom_emoji_ids: Iterable[int]) -> set[str]:

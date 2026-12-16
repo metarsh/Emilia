@@ -6,6 +6,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from Emilia.custom_filter import CONNECTED_COMMANDS, callbackquery, command
 from Emilia.database.connection import connectDB
 from Emilia.locales import tr
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES
 from Emilia.utils.client_context import bot_username
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.command_policy import CHAT_SCOPES
@@ -34,7 +35,7 @@ async def Connect(client, message):
         if len(args) != 2:
             return await reply_usage(message, Connect)
         return await connect_button(client, message, args[1])
-    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL):
+    if message.chat.type not in (*GROUP_CHAT_TYPES, ChatType.CHANNEL):
         return
     await message.reply_text(
         tr("connect.tap_the_following_button_to_connect_to"),

@@ -1,4 +1,5 @@
 +++
+button = "Captcha"
 title = "CAPTCHA"
 hidden = true
 +++
@@ -18,7 +19,7 @@ I can stop new members from sending messages or adding reactions until they veri
 
 **Tips:**
 
-- Button mode uses the welcome message.
+- After joining, button mode uses the welcome message. For join requests, look in our private chat.
 - Maths and text modes open an image challenge in private. Users have three attempts and can choose an answer or reply to the challenge.
 - You can require rules acceptance after any challenge.
 - Lost the welcome message? Send me `/start` privately and choose Pending verifications.

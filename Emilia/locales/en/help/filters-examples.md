@@ -1,4 +1,5 @@
 +++
+button = "Examples"
 title = "Filter examples"
 hidden = true
 +++

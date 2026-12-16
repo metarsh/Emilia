@@ -7,18 +7,22 @@ import time
 from dataclasses import dataclass, field
 from functools import wraps
 from io import BytesIO
+from types import SimpleNamespace
 from typing import Any
 
 from aiohttp import ClientError
 from groq import APIStatusError, AsyncGroq
 from pymongo.errors import DuplicateKeyError, PyMongoError
-from pyrogram.enums import ChatAction, ChatType, MessageEntityType
+from pyrogram import Client
+from pyrogram.enums import ChatAction, ChatType, MessageEntityType, ParseMode
+from pyrogram.errors import RPCError
 
 from Emilia.application import LOGGER, db
 from Emilia.config import Config
 from Emilia.custom_filter import command, listen
 from Emilia.database.common import atomic_upsert
 from Emilia.locales import tr
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES
 from Emilia.utils.chat_status import is_user_admin
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker
@@ -124,11 +128,11 @@ class GroqChatSession:
             rest.pop(0)
         self.history = ([system] if system else []) + rest
 
-    async def send(self, content: str) -> ChatResponse:
+    async def send(self, content: str, message=None) -> ChatResponse:
         async with self._send_lock:
-            return await self._send(content)
+            return await self._send(content, message)
 
-    async def _send(self, content: str) -> ChatResponse:
+    async def _send(self, content: str, message=None) -> ChatResponse:
         previous_history = self.history.copy()
         self.history.append({"role": "user", "content": content})
         self._trim_history()
@@ -145,11 +149,19 @@ class GroqChatSession:
                 kwargs["tools"] = TOOLS
                 kwargs["tool_choice"] = "auto"
 
-            completion = await groq_client.chat.completions.create(**kwargs)
-            msg = completion.choices[0].message
+            if message and message.chat.type == ChatType.PRIVATE:
+                stopped, text, tool_calls = await _stream_private_result(message, kwargs)
+                if stopped:
+                    self.history = previous_history
+                    return ChatResponse(type="stopped", text="")
+            else:
+                completion = await groq_client.chat.completions.create(**kwargs)
+                msg = completion.choices[0].message
+                text = msg.content or ""
+                tool_calls = msg.tool_calls or ()
 
-            if msg.tool_calls:
-                tc = msg.tool_calls[0]
+            if tool_calls:
+                tc = tool_calls[0]
                 if tc.function.name == "prepare_voice_note":
                     try:
                         args = json.loads(tc.function.arguments)
@@ -159,7 +171,7 @@ class GroqChatSession:
                         if not voice_text:
                             raise ValueError("Voice text is empty")
                     except (ValueError, TypeError):
-                        fallback = (msg.content or "").strip() or random.choice(RANDOM_RESPONSES)
+                        fallback = text.strip() or random.choice(RANDOM_RESPONSES)
                         self.history.append({"role": "assistant", "content": fallback})
                         self._trim_history()
                         return ChatResponse(type="text", text=fallback)
@@ -194,12 +206,12 @@ class GroqChatSession:
                         voice_text=voice_text,
                     )
                 else:
-                    fallback = (msg.content or "").strip() or random.choice(RANDOM_RESPONSES)
+                    fallback = text.strip() or random.choice(RANDOM_RESPONSES)
                     self.history.append({"role": "assistant", "content": fallback})
                     self._trim_history()
                     return ChatResponse(type="text", text=fallback)
 
-            response_text = (msg.content or "").strip() or random.choice(RANDOM_RESPONSES)
+            response_text = text.strip() or random.choice(RANDOM_RESPONSES)
             self.history.append({"role": "assistant", "content": response_text})
             self._trim_history()
             return ChatResponse(type="text", text=response_text)
@@ -207,6 +219,82 @@ class GroqChatSession:
         except BaseException:
             self.history = previous_history
             raise
+
+
+_drafts = {}
+
+
+@Client.on_stopped_message_generation()
+async def stop_generation(client, update):
+    stop = _drafts.get((client, update.chat.id, update.draft_id))
+    if stop:
+        stop.set()
+
+
+async def _stream_private_result(message, kwargs):
+    client = message._client
+    key = (client, message.chat.id, message.id)
+    stop = _drafts[key] = asyncio.Event()
+    text = ""
+    calls: dict[int, dict[str, str]] = {}
+    next_send = 0
+    try:
+        stream = await groq_client.chat.completions.create(**kwargs, stream=True)
+        async with stream:
+            async for chunk in stream:
+                if stop.is_set():
+                    return True, "", ()
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                text += getattr(delta, "content", None) or ""
+                for part in getattr(delta, "tool_calls", None) or ():
+                    idx = part.index if getattr(part, "index", None) is not None else len(calls)
+                    entry = calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    if getattr(part, "id", None):
+                        entry["id"] = part.id
+                    fn = getattr(part, "function", None)
+                    if fn:
+                        if getattr(fn, "name", None):
+                            entry["name"] += fn.name
+                        if getattr(fn, "arguments", None):
+                            entry["arguments"] += fn.arguments
+                if (
+                    text.strip()
+                    and not calls
+                    and time.monotonic() >= next_send
+                    and utf16_length(text) <= 4096
+                ):
+                    try:
+                        await client.send_message_draft(
+                            message.chat.id,
+                            message.id,
+                            text,
+                            message_thread_id=message.message_thread_id,
+                            parse_mode=ParseMode.DISABLED,
+                            can_stop=True,
+                            keep_on_stop=False,
+                        )
+                        next_send = time.monotonic() + 1
+                    except RPCError:
+                        next_send = float("inf")
+        if stop.is_set():
+            return True, "", ()
+        tool_calls = tuple(
+            SimpleNamespace(
+                id=entry["id"],
+                function=SimpleNamespace(name=entry["name"], arguments=entry["arguments"]),
+            )
+            for _, entry in sorted(calls.items())
+        )
+        return False, text, tool_calls
+    finally:
+        _drafts.pop(key, None)
+
+
+async def _stream_private(message, kwargs):
+    stopped, text, _ = await _stream_private_result(message, kwargs)
+    return None if stopped else text
 
 
 # voice generation
@@ -427,7 +515,7 @@ async def handleChatRequest(message, query: str) -> ChatResponse | None:
     state.active_requests += 1
     try:
         chat = await getOrCreateChat(state)
-        response = await chat.send(query)
+        response = await chat.send(query, message)
         if response:
             mem_text = response.text or response.voice_text or ""
             if mem_text and state.chat is chat:
@@ -466,10 +554,7 @@ def _main_bot_only(handler):
 @_main_bot_only
 @anonadmin_checker
 async def chatbotcheck(client, message):
-    if message.chat.type in (
-        ChatType.GROUP,
-        ChatType.SUPERGROUP,
-    ) and not await is_user_admin(
+    if message.chat.type in GROUP_CHAT_TYPES and not await is_user_admin(
         message, user_id=actor_id(message) if actor_user(message) else None, silent=True
     ):
         return
@@ -559,6 +644,8 @@ async def message_handler(client, message):
         await message.reply_text(random.choice(RANDOM_RESPONSES))
         return
 
+    if response.type == "stopped":
+        return
     if response.type == "voice" and response.voice_text and response.voice_text.strip():
         ogg_path = None
         try:

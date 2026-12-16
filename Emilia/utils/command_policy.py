@@ -3,23 +3,29 @@ from pyrogram.types import CallbackQuery, InlineQuery, Message
 
 from Emilia.locales import tr
 from Emilia.services.rate_limit import check_limit, claim_notice
-from Emilia.utils.chat_context import effective_chat
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES, SUPERGROUP_CHAT_TYPES, effective_chat
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.message_actor import actor_id
 
 CHAT_SCOPES = {
-    "any": (ChatType.PRIVATE, ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL),
-    "group": (ChatType.GROUP, ChatType.SUPERGROUP),
-    "supergroup": (ChatType.SUPERGROUP,),
-    "supergroup_or_channel": (ChatType.SUPERGROUP, ChatType.CHANNEL),
+    "channel_dm": (ChatType.DIRECT,),
+    "any": (ChatType.PRIVATE, *GROUP_CHAT_TYPES, ChatType.CHANNEL),
+    "group": GROUP_CHAT_TYPES,
+    "supergroup": SUPERGROUP_CHAT_TYPES,
+    "supergroup_or_channel": (*SUPERGROUP_CHAT_TYPES, ChatType.CHANNEL),
     "private": (ChatType.PRIVATE,),
-    "group_or_channel": (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL),
+    "group_or_channel": (*GROUP_CHAT_TYPES, ChatType.CHANNEL),
 }
 
 
 async def check_chat_scope(message, scope="any", *, allow_connected=False):
     event = message
     message = getattr(event, "message", None) or event
+    if scope == "channel_dm":
+        if message.chat.type == ChatType.DIRECT:
+            return True
+        await answer_denial(event, "Reply to a suggested post in a channel’s direct messages.")
+        return False
     denial_key = (
         "errors.private_only"
         if scope == "private"
@@ -73,4 +79,6 @@ async def answer_denial(update, text=None, *, alert=False):
     elif isinstance(update, InlineQuery):
         await update.answer([], cache_time=0, is_personal=True)
     elif isinstance(update, Message) and text:
-        await update.reply_text(text)
+        from Emilia.ui.personal import personal_reply
+
+        await personal_reply(update, text)

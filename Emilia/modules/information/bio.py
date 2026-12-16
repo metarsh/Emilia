@@ -11,8 +11,9 @@ from Emilia.database.afk import is_afk
 from Emilia.database.karma import user_global_karma
 from Emilia.database.user_info import get_bio, get_me, set_bio, set_me
 from Emilia.locales import tr
+from Emilia.ui.personal import delete_panel, is_panel, personal_reply
 from Emilia.utils.auth import is_dev, is_owner
-from Emilia.utils.chat_context import effective_chat, effective_chat_id
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES, effective_chat, effective_chat_id
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.get_user import normalize_peer, reply_target, resolve_target
@@ -38,7 +39,7 @@ btn = InlineKeyboardMarkup(
 @callbackquery(filters=filters.regex(pattern="close_info"))
 async def close_info(_, cb):
     await cb.answer()
-    await cb.message.delete()
+    await delete_panel(cb.message)
 
 
 @command("info", disable=True, allow_connected=True)
@@ -65,7 +66,7 @@ async def _info(_, message):
         LOGGER.debug("Optional karma lookup failed", exc_info=True)
 
     text += tr("bio.premium_user", premium_user="Yes" if user.is_premium else "No")
-    if effective_chat(message).type in (enums.ChatType.GROUP, enums.ChatType.SUPERGROUP):
+    if effective_chat(message).type in GROUP_CHAT_TYPES:
         text += "\n**Presence**: "
         member = None
         try:
@@ -123,13 +124,21 @@ async def _info(_, message):
     except PyMongoError:
         LOGGER.debug("Optional level lookup failed", exc_info=True)
 
+    if message.chat.id < 0:
+        sent = await personal_reply(message, text, reply_markup=btn)
+        if sent and is_panel(sent):
+            await remember_menu(sent, actor_id(message), client=_)
+        return
     # Media Dispatch
     # download_media is IO heavy.
     if user.photo:
         pic = None
         try:
             pic = await _.download_media(user.photo.big_file_id, in_memory=True)
-            sent = await _.send_photo(message.chat.id, photo=pic, caption=text, reply_markup=btn)
+            photo_kwargs = {"photo": pic, "caption": text, "reply_markup": btn}
+            if thread_id := getattr(message, "message_thread_id", None):
+                photo_kwargs["message_thread_id"] = thread_id
+            sent = await _.send_photo(message.chat.id, **photo_kwargs)
         except (RPCError, OSError, TimeoutError):
             LOGGER.debug("Profile photo delivery failed", exc_info=True)
             sent = await message.reply(text, reply_markup=btn)

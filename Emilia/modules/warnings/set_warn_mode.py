@@ -1,11 +1,9 @@
 import html
 
-from pyrogram.enums import ChatType
-
 from Emilia.custom_filter import command
 from Emilia.database.warnings import WarnModeMap, set_warn_mode_db
 from Emilia.locales import tr
-from Emilia.utils.chat_context import effective_chat, effective_chat_id
+from Emilia.utils.chat_context import SUPERGROUP_CHAT_TYPES, effective_chat, effective_chat_id
 from Emilia.utils.chat_status import is_bot_admin, user_has_permission
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.decorators import anonadmin_checker
@@ -45,7 +43,7 @@ async def set_warn_mode(client, message):
     argument = words[1]
     if (
         argument in {"mute", "tban", "tmute"}
-        and effective_chat(message).type != ChatType.SUPERGROUP
+        and effective_chat(message).type not in SUPERGROUP_CHAT_TYPES
     ):
         return await message.reply_text(tr("errors.supergroup_only"))
 

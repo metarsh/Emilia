@@ -39,6 +39,7 @@ from Emilia.ui.message import public_web_url
 from Emilia.ui.onboarding import group_home, home
 from Emilia.utils.anime import AUTH_USERS, get_btns
 from Emilia.utils.anime_data import anime_error, get_additional_info, get_anime, get_recommendations
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES
 from Emilia.utils.client_context import bot_name, bot_username
 from Emilia.utils.decorators import leavemute
 from Emilia.utils.menu_guard import CallbackAccess, remember_menu
@@ -157,16 +158,38 @@ async def starttt(client, message):
                 current_bot_id = int(client.bot_token.split(":", 1)[0])
                 await add_chat(message.chat.id, message.chat.title, bot_id=current_bot_id)
 
-            if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+            if message.chat.type in GROUP_CHAT_TYPES:
                 await group_home(bot_name(client), bot_username(client), message.chat.id).reply(
                     message
                 )
         return
 
     if len(message.text.split()) > 1:
+        if not message.from_user or message.sender_chat:
+            return
         user = message.from_user.id
         chat = message.chat.id
         deep_cmd_list = (message.text.split()[1]).split("_")
+
+        if deep_cmd_list == ["verify"] and message.chat.type == ChatType.PRIVATE:
+            from Emilia.modules.greetings.captcha.recovery import PAGE_SIZE
+            from Emilia.services.captcha import pending_page
+            from Emilia.ui.onboarding import pending_verifications
+
+            rows = await pending_page(client, user, 0, PAGE_SIZE + 1)
+            return await pending_verifications(rows[:PAGE_SIZE], 0, len(rows) > PAGE_SIZE).reply(
+                message
+            )
+
+        if deep_cmd_list[0] in {"appeal", "inbox"}:
+            from Emilia.modules.report.inbox import open_appeal, open_inbox
+
+            if message.chat.type != ChatType.PRIVATE:
+                return
+            if len(deep_cmd_list) != 2 or not re.fullmatch(r"-[1-9][0-9]{0,15}", deep_cmd_list[1]):
+                return await message.reply_text("This group link is incomplete.")
+            handler = open_appeal if deep_cmd_list[0] == "appeal" else open_inbox
+            return await handler(client, message, int(deep_cmd_list[1]))
 
         # Captcha
         if start_query_is(message, name="captcha"):

@@ -1,3 +1,4 @@
+from Emilia.ui.personal import panel_id
 from Emilia.utils.cb_token import stash, unstash
 
 
@@ -6,7 +7,7 @@ async def list_callback(state: dict, *, client, query=None) -> str:
         state,
         client=client,
         chat_id=query.message.chat.id if query else None,
-        message_id=query.message.id if query else None,
+        message_id=panel_id(query.message) if query else None,
     )
     return ("almenu:" if state["action"] in ("lsadd", "lsupdt") else "alset:") + token
 
@@ -17,7 +18,7 @@ async def read_list_callback(query, *, client):
             query.data.partition(":")[2],
             client=client,
             chat_id=query.message.chat.id,
-            message_id=query.message.id,
+            message_id=panel_id(query.message),
         )
         return state if _valid_state(state) else None
     # Read menus sent before token-based callbacks were introduced.

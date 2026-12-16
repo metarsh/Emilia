@@ -8,6 +8,7 @@ from pyrogram.types import RichBlockButtons
 
 from Emilia.application import redis_client
 from Emilia.locales import tr
+from Emilia.ui.personal import is_panel, panel_id, personal_actor
 
 
 def callback_is_present(client, query) -> bool:
@@ -23,6 +24,8 @@ def callback_is_present(client, query) -> bool:
     ):
         return False
     if message.chat.type == ChatType.PRIVATE and message.chat.id != query.from_user.id:
+        return False
+    if is_panel(message) and not personal_actor(query):
         return False
     author = getattr(message, "from_user", None)
     channel_post = (
@@ -58,7 +61,13 @@ def callback_is_present(client, query) -> bool:
 
 async def _refresh_callback_message(client, query):
     message = query.message
-    if not message or not message.chat or not query.data or not query.from_user:
+    if (
+        is_panel(message)
+        or not message
+        or not message.chat
+        or not query.data
+        or not query.from_user
+    ):
         return False
     if message.chat.type == ChatType.PRIVATE and message.chat.id != query.from_user.id:
         return False
@@ -86,7 +95,9 @@ def _menu_key(chat_id: int, message_id: int, client=None) -> str:
 
 async def remember_menu(message, user_id: int, ttl: int = MENU_TTL, *, client=None) -> None:
     client = client or getattr(message, "_client", None)
-    await redis_client.set(_menu_key(message.chat.id, message.id, client), str(user_id), ex=ttl)
+    await redis_client.set(
+        _menu_key(message.chat.id, panel_id(message), client), str(user_id), ex=ttl
+    )
 
 
 async def _resolve(value, client, query):
@@ -112,7 +123,9 @@ class CallbackAccess:
     async def resolve_owner(self, client, query) -> int | None:
         if self.user_id is not None:
             return await _resolve(self.user_id, client, query)
-        raw = await redis_client.get(_menu_key(query.message.chat.id, query.message.id, client))
+        raw = await redis_client.get(
+            _menu_key(query.message.chat.id, panel_id(query.message), client)
+        )
         try:
             owner_id = int(raw)
         except (TypeError, ValueError):

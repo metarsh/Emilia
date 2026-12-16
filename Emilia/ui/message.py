@@ -8,6 +8,8 @@ from pyrogram.enums import MessageMediaType, ParseMode
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 
+from Emilia.ui.personal import is_panel
+
 
 def public_web_url(value: str | None) -> bool:
     if not value or any(character.isspace() for character in value):
@@ -60,6 +62,14 @@ class Screen:
 
     async def edit(self, message):
         try:
+            if is_panel(message):
+                return await message._client.edit_ephemeral_message_text(
+                    message.chat.id,
+                    message.receiver_user.id,
+                    message.ephemeral_message_id,
+                    self.text,
+                    **self.options(),
+                )
             if message.media and message.media != MessageMediaType.WEB_PAGE:
                 sent = await self.reply(message)
                 await message.edit_reply_markup(reply_markup=None)

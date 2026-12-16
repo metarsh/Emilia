@@ -222,35 +222,7 @@ async def dispatch_text_math_captcha(
     if not challenge or challenge["stage"] != mode or not await captcha.claim(challenge):
         return
     try:
-        reuse = challenge.get("rendered") and not captcha.puzzle_stale(challenge)
-        if reuse:
-            choices, answer, rendered = (
-                challenge["choices"],
-                challenge["answer"],
-                challenge["rendered"],
-            )
-        elif mode == "text":
-            choices = RandomStringGen()
-            rendered = answer = random.SystemRandom().choice(choices)
-        elif mode == "math":
-            numbers, choices = mathCaptchaGen()
-            rendered = f"{numbers['num01']} + {numbers['num02']} = ?"
-            answer = str(numbers["answer"])
-        else:
-            raise ValueError("Unknown CAPTCHA mode")
-
-        def render():
-            image = ImageCaptcha(
-                width=320 if mode == "math" else 270,
-                height=90,
-                fonts=[str(Path(Config.FONT_DIRECTORY) / "DejaVuSans.ttf")],
-                font_sizes=(50,),
-            )
-            stream = image.generate(rendered)
-            stream.name = "captcha.png"
-            return stream
-
-        image = await run_in_thread(render)
+        choices, answer, rendered, image, until = await puzzle(challenge)
         try:
             progress = tr("captcha.complete_prompt")
             if challenge["attempts"]:
@@ -270,9 +242,7 @@ async def dispatch_text_math_captcha(
                 choices=choices,
                 answer=answer,
                 rendered=rendered,
-                puzzle_until=challenge["puzzle_until"]
-                if reuse
-                else datetime.now(UTC) + captcha.PUZZLE_TTL,
+                puzzle_until=until,
             ):
                 return sent
             await sent.delete()
@@ -282,3 +252,38 @@ async def dispatch_text_math_captcha(
         if challenge.get("claimed"):
             await finish_cleanup(captcha.release(challenge))
         raise
+
+
+async def puzzle(challenge):
+    mode = challenge["stage"]
+    reuse = challenge.get("rendered") and not captcha.puzzle_stale(challenge)
+    if reuse:
+        choices, answer, rendered = (
+            challenge["choices"],
+            challenge["answer"],
+            challenge["rendered"],
+        )
+    elif mode == "text":
+        choices = RandomStringGen()
+        rendered = answer = random.SystemRandom().choice(choices)
+    elif mode == "math":
+        numbers, choices = mathCaptchaGen()
+        rendered = f"{numbers['num01']} + {numbers['num02']} = ?"
+        answer = str(numbers["answer"])
+    else:
+        raise ValueError("Unknown CAPTCHA mode")
+
+    def render():
+        image = ImageCaptcha(
+            width=320 if mode == "math" else 270,
+            height=90,
+            fonts=[str(Path(Config.FONT_DIRECTORY) / "DejaVuSans.ttf")],
+            font_sizes=(50,),
+        )
+        stream = image.generate(rendered)
+        stream.name = "captcha.png"
+        return stream
+
+    image = await run_in_thread(render)
+    until = challenge["puzzle_until"] if reuse else datetime.now(UTC) + captcha.PUZZLE_TTL
+    return choices, answer, rendered, image, until

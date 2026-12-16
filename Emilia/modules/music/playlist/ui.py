@@ -1,9 +1,11 @@
 import asyncio
+from html import escape
 
 from pyrogram import Client
 from pyrogram.enums import ButtonStyle
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
+from Emilia.config import Config
 from Emilia.database import playlists as db
 from Emilia.locales import tr
 from Emilia.modules.music.playlist.core import (
@@ -13,6 +15,7 @@ from Emilia.modules.music.playlist.core import (
     format_duration,
 )
 from Emilia.modules.music.playlist.utils import EXPORT_FORMATS
+from Emilia.ui.keyboard import compact_label, disabled
 from Emilia.utils.client_context import bot_username
 
 G_LIBRARY = "⌘"
@@ -78,7 +81,7 @@ def pager_row(
     if page > 0:
         row.append(_button(G_PREV, verb, pid, str(page - 1)))
     else:
-        row.append(InlineKeyboardButton(" ", callback_data=NOOP))
+        row.append(disabled(G_PREV))
 
     row.append(
         InlineKeyboardButton(
@@ -90,7 +93,7 @@ def pager_row(
     if page < total_pages - 1:
         row.append(_button(G_NEXT, verb, pid, str(page + 1)))
     else:
-        row.append(InlineKeyboardButton(" ", callback_data=NOOP))
+        row.append(disabled(G_NEXT))
 
     return row
 
@@ -148,6 +151,15 @@ def render_root(
             ]
         )
     else:
+        if Config.MINI_APP_URL and not first_time:
+            rows[0].append(
+                InlineKeyboardButton(
+                    "Edit tracks",
+                    web_app=WebAppInfo(
+                        url=f"{Config.MINI_APP_URL}/settings/library/{Config.BOT_ID}"
+                    ),
+                )
+            )
         rows.append([_back_button("help:start")])
     return text, InlineKeyboardMarkup(rows)
 
@@ -158,11 +170,8 @@ def _list_rows(playlists: list[dict]) -> list[list[InlineKeyboardButton]]:
         glyph = MODE_GLYPH.get(pl.get("access_mode"), "")
         count = pl.get("song_count", 0)
         title = pl.get("title", "Untitled")
-        # Telegram truncates long button labels mid-glyph; clip ourselves so the
-        # song count stays readable.
-        if len(title) > 24:
-            title = title[:23] + "…"
-        label = f"{glyph} {title} · {count}"
+        title = compact_label(title, 20)
+        label = f"{glyph} {title} ({count})"
         rows.append([_button(label, "view", pl["playlist_id"])])
     return rows
 
@@ -250,7 +259,7 @@ def render_discovery(
                 "playlist.ui.songs_plays",
                 position=i,
                 glyph=glyph,
-                title=pl.get("title", "Untitled"),
+                title=escape(pl.get("title") or "Untitled"),
                 song_count=pl.get("song_count", 0),
                 plays=pl.get("plays", 0),
                 likes=pl.get("likes", 0),
@@ -293,10 +302,10 @@ async def render_playlist_view(
     caption = build_playlist_caption(pl)
 
     if songs:
-        lines = [caption, "", "**Tracks**"]
+        lines = [caption, "", "**Tracks**", ""]
         for s in songs:
             lines.append(
-                f"`{s.get('position', 0):>3}.` {s.get('title', 'Unknown')} "
+                f"`{s.get('position', 0):>3}.` {escape(compact_label(s.get('title') or 'Untitled', 52))} "
                 f"`({format_duration(s.get('duration', 0))})`"
             )
         text = "\n".join(lines)
@@ -369,7 +378,7 @@ def render_more(pl: dict, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     text = tr(
         "playlist.ui.more_stats_plays_likes_completion_activity_who_changed",
         g_more=G_MORE,
-        title=pl.get("title", "Untitled"),
+        title=escape(pl.get("title") or "Untitled"),
         g_stats=G_STATS,
         g_feed=G_FEED,
         g_lineage=G_LINEAGE,
@@ -416,7 +425,7 @@ def render_manage(pl: dict, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     text = tr(
         "playlist.ui.manage_access_editors_songs",
         g_edit=G_EDIT,
-        title=pl.get("title", "Untitled"),
+        title=escape(pl.get("title") or "Untitled"),
         mode=MODE_GLYPH.get(mode, ""),
         mode_2=MODE_LABEL.get(mode, "Private"),
         editors=len(editors),
@@ -462,7 +471,7 @@ def render_access(pl: dict) -> tuple[str, InlineKeyboardMarkup]:
 
     text = tr(
         "playlist.ui.access_private_only_editors_unlisted_anyone_link_public",
-        title=pl.get("title", "Untitled"),
+        title=escape(pl.get("title") or "Untitled"),
         mode_glyph=MODE_GLYPH[db.ACCESS_PRIVATE],
         mode_glyph_2=MODE_GLYPH[db.ACCESS_UNLISTED],
         mode_glyph_3=MODE_GLYPH[db.ACCESS_PUBLIC],
@@ -522,7 +531,7 @@ def render_delete_confirm(pl: dict) -> tuple[str, InlineKeyboardMarkup]:
     text = tr(
         "playlist.ui.delete_removes_playlist_all_its_songs_forks_other",
         g_delete=G_DELETE,
-        title=pl.get("title", "Untitled"),
+        title=escape(pl.get("title") or "Untitled"),
         song_count=pl.get("song_count", 0),
     )
     markup = InlineKeyboardMarkup(
@@ -560,7 +569,7 @@ def render_share(pl: dict, link: str) -> tuple[str, InlineKeyboardMarkup]:
     text = tr(
         "playlist.ui.share_id",
         g_share=G_SHARE,
-        title=pl.get("title", "Untitled"),
+        title=escape(pl.get("title") or "Untitled"),
         link=link,
         pid=pid,
         note=note,
@@ -632,7 +641,7 @@ def render_song_picker(
                     "playlist.ui.render_song_picker_glyph_position_title",
                     glyph=glyph,
                     position=s.get("position"),
-                    title=(s.get("title") or "")[:28],
+                    title=compact_label(s.get("title") or "", 20),
                 ),
                 mode,
                 pid,
@@ -674,7 +683,7 @@ def render_editors(pl: dict, names: dict[int, str]) -> tuple[str, InlineKeyboard
                 tr(
                     "playlist.ui.render_playlist_view_g_liked_likes",
                     g_liked=G_DELETE,
-                    likes=names.get(uid, str(uid)),
+                    likes=compact_label(names.get(uid) or str(uid), 22),
                 ),
                 "editors",
                 pid,
@@ -693,7 +702,7 @@ def render_export_picker(pl: dict) -> tuple[str, InlineKeyboardMarkup]:
     text = tr(
         "playlist.ui.export_json_full_metadata_re_importable_m3u_opens",
         g_export=G_EXPORT,
-        title=pl.get("title", "Untitled"),
+        title=escape(pl.get("title") or "Untitled"),
     )
     rows = [
         [_button(fmt.upper(), "export", pid, fmt) for fmt in EXPORT_FORMATS],

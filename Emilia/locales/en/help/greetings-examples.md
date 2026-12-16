@@ -1,4 +1,5 @@
 +++
+button = "Examples"
 title = "Greeting examples"
 hidden = true
 +++

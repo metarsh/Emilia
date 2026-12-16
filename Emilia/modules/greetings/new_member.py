@@ -2,7 +2,7 @@ from pymongo.errors import PyMongoError
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import MessageDeleteForbidden, RPCError
-from pyrogram.types import ChatMemberUpdated, InlineKeyboardMarkup
+from pyrogram.types import ChatMemberUpdated, EphemeralMessageParameters, InlineKeyboardMarkup
 from redis.exceptions import RedisError
 
 from Emilia.application import LOGGER
@@ -10,10 +10,9 @@ from Emilia.database.welcome import (
     DEFAUT_WELCOME,
     GetCleanWelcome,
     GetCleanWelcomeMessage,
-    GetWelcome,
-    GetWelcomemessageOnOff,
     SetCleanWelcomeMessage,
     get_captcha_policy,
+    welcome_delivery,
 )
 from Emilia.locales import tr
 from Emilia.modules.greetings.captcha import button_captcha, text_captcha
@@ -171,36 +170,37 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
             if needs_captcha:
                 await client.send_message(chat_id, tr("new_member.i_haven_t_got_the_rights_to"))
 
-        if not await GetWelcomemessageOnOff(chat_id):
+        enabled, audience, public, private = await welcome_delivery(chat_id)
+        if not enabled or audience == "private":
             if CaptchaButton:
+                # Verification has to survive an offline recipient.
                 await _send_captcha_prompt(client, chat_id, CaptchaButton, challenge)
+        if not enabled:
             return
-
-        # A captcha is time-critical. Its prompt must reach newly restricted users.
-        async def welcome_send(send, *args, **kwargs):
-            if CaptchaButton:
-                return await send(*args, **kwargs)
-            return await automatic_send(client, chat_id, "welcome", send, *args, **kwargs)
-
-        try:
-            greeting = await GetWelcome(chat_id)
-            if greeting and greeting[1]:
-                Content, Text, DataType = greeting
-                Text, buttons = button_markdown_parser(Text)
-                reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
-                WelcomeSentMessage = await welcome_send(
-                    SendWelcomeMessage,
+        if audience in {"both", "private"} and not NewUserJson.is_bot:
+            try:
+                await automatic_send(
+                    client,
+                    user_id,
+                    "private_welcome",
+                    _greet,
                     client,
                     message,
                     NewUserJson,
-                    Content,
-                    Text,
-                    DataType,
-                    reply_markup=reply_markup,
+                    private,
+                    private=True,
                 )
+            except (RPCError, OSError, ValueError) as exc:
+                LOGGER.warning("Private welcome failed in %s (%s)", chat_id, type(exc).__name__)
+        if audience == "private":
+            return
+        try:
+            if CaptchaButton:
+                WelcomeSentMessage = await _greet(client, message, NewUserJson, public)
             else:
-                Text = await DefaultWelcomeFillings(message, DEFAUT_WELCOME, NewUserJson)
-                WelcomeSentMessage = await welcome_send(client.send_message, chat_id, text=Text)
+                WelcomeSentMessage = await automatic_send(
+                    client, chat_id, "welcome", _greet, client, message, NewUserJson, public
+                )
             if WelcomeSentMessage is None:
                 if not CaptchaButton:
                     return
@@ -270,3 +270,20 @@ async def SetNewMemMessageIDs(chat_id, sent, *, challenge=None, buttons=None):
         )
     if await GetCleanWelcome(chat_id):
         await SetCleanWelcomeMessage(chat_id, sent.id)
+
+
+async def _greet(client, message, user, greeting, *, private=False):
+    options = {}
+    if private:
+        options["ephemeral_message_parameters"] = EphemeralMessageParameters(
+            receiver_user_id=user.id
+        )
+    if greeting and greeting[1]:
+        content, text, kind = greeting
+        text, buttons = button_markdown_parser(text)
+        markup = InlineKeyboardMarkup(buttons) if buttons else None
+        return await SendWelcomeMessage(
+            client, message, user, content, text, kind, markup, **options
+        )
+    text = await DefaultWelcomeFillings(message, DEFAUT_WELCOME, user)
+    return await client.send_message(message.chat.id, text=text, **options)

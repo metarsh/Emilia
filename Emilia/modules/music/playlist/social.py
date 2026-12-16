@@ -178,7 +178,7 @@ async def render_stats(playlist_id: str) -> str:
         "",
         f"`•` **Owner:** {owner}",
         tr("playlist.social.created_d_ago", age_days=age_days),
-        f"`•` **Songs:** {songs} · {format_duration(pl.get('duration_total', 0))}",
+        f"`•` **Songs:** {songs}  {format_duration(pl.get('duration_total', 0))}",
         "",
         f"`▷ Plays ` `{render_bar(plays, peak)}` {plays}",
         f"`♡ Likes ` `{render_bar(likes, peak)}` {likes}",

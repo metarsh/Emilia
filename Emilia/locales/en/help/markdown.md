@@ -1,4 +1,5 @@
 +++
+button = "Text styles"
 title = "Message styling"
 hidden = true
 +++

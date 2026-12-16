@@ -127,6 +127,8 @@ async def _shutdown(runtime) -> None:
 
     EmiliaClient.draining = True
     await run_step("heartbeat", lambda: HEARTBEAT_FILE.unlink(missing_ok=True))
+    if getattr(runtime, "mini_app", None):
+        await run_step("mini app", runtime.mini_app.cleanup)
     await run_step("scheduler", runtime.scheduler.aclose)
     await run_step("background tasks", tasks.shutdown_background_tasks)
     from Emilia.utils.metrics import flush_metrics
@@ -227,6 +229,10 @@ async def main() -> None:
         logging.getLogger().addHandler(_error_channel_handler)
         spawn(flush_metrics_loop(), name="command_metrics")
         flush_pending_handlers()
+        if Config.MINI_APP_URL:
+            from Emilia.services.mini_app import start_mini_app
+
+            runtime.mini_app = await start_mini_app()
         await asyncio.wait_for(pgram.start(), timeout=Config.CLONE_START_TIMEOUT)
         Config.BOT_USERNAME = pgram.me.username or Config.BOT_USERNAME
         from Emilia.modules.music.core.call import music_runtime

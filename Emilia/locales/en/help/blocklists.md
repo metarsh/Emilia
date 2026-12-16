@@ -1,4 +1,5 @@
 +++
+button = "Blocklist"
 title = "Blocklists"
 children = ["blocklists-examples"]
 +++

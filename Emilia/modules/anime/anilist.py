@@ -2,24 +2,40 @@ import asyncio
 import random
 import re
 import time
+from copy import copy
 
 from pyrogram import Client, filters
 from pyrogram.enums import ButtonStyle, ChatAction, ChatType
-from pyrogram.errors import RPCError, WebpageCurlFailed, WebpageMediaEmpty
+from pyrogram.errors import (
+    BadRequest,
+    Forbidden,
+    MessageNotModified,
+    RPCError,
+    WebpageCurlFailed,
+    WebpageMediaEmpty,
+)
 from pyrogram.types import (
     CallbackQuery,
+    EphemeralMessageParameters,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
     Message,
 )
 
-from Emilia.application import LOGGER, db
+from Emilia.application import db
 from Emilia.config import Config
 from Emilia.custom_filter import callbackquery, command
 from Emilia.database.common import atomic_upsert
 from Emilia.locales import tr
 from Emilia.services.anilist_auth import code_cmd as code_cmd
+from Emilia.ui.personal import (
+    attach_recipient,
+    delete_panel,
+    is_panel,
+    personal_actor,
+    personal_reply,
+)
 from Emilia.utils.anime import (
     AUTH_USERS,
     PIC_LS,
@@ -89,32 +105,67 @@ no_pic = [
 ]
 
 
-async def _send_lookup_photo(client, chat_id, user_id, photo, caption, buttons):
+async def _send_lookup_photo(
+    client, chat_id, user_id, photo, caption, buttons, *, personal=None, message_thread_id=None
+):
+    options = {"caption": caption, "reply_markup": buttons}
+    thread_id = message_thread_id or getattr(personal, "message_thread_id", None)
+    if thread_id:
+        options["message_thread_id"] = thread_id
+    if personal is not None:
+        options["ephemeral_message_parameters"] = EphemeralMessageParameters(
+            receiver_user_id=user_id
+        )
     try:
-        sent = await client.send_photo(chat_id, photo, caption=caption, reply_markup=buttons)
-        await remember_menu(sent, user_id, client=client)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", photo)
-        sent = await client.send_photo(chat_id, failed_pic, caption=caption, reply_markup=buttons)
-        await remember_menu(sent, user_id, client=client)
+        try:
+            sent = await client.send_photo(chat_id, photo, **options)
+        except (WebpageMediaEmpty, WebpageCurlFailed):
+            sent = await client.send_photo(chat_id, failed_pic, **options)
+    except (BadRequest, Forbidden):
+        if personal is None:
+            raise
+        return await personal_reply(personal, caption, start="help_anime")
+    if sent:
+        sent = attach_recipient(sent, user_id)
+        if buttons:
+            await remember_menu(sent, user_id, client=client)
+
+
+async def _edit_result(query, kind, **options):
+    # Kurigram's CallbackQuery shortcuts only address conventional message IDs.
+    if is_panel(query.message):
+        if not personal_actor(query):
+            return
+        try:
+            return await getattr(query._client, f"edit_ephemeral_message_{kind}")(
+                query.message.chat.id,
+                query.from_user.id,
+                query.message.ephemeral_message_id,
+                **options,
+            )
+        except MessageNotModified:
+            return None
+    try:
+        return await getattr(query, f"edit_message_{kind}")(**options)
+    except MessageNotModified:
+        return None
 
 
 async def _edit_lookup_photo(query, photo, caption, buttons):
     try:
-        await query.edit_message_media(
-            InputMediaPhoto(photo, caption=caption), reply_markup=buttons
+        await _edit_result(
+            query, "media", media=InputMediaPhoto(photo, caption=caption), reply_markup=buttons
         )
     except (WebpageMediaEmpty, WebpageCurlFailed):
-        LOGGER.debug("Anime media URL: %s", photo)
-        await query.edit_message_media(
-            InputMediaPhoto(failed_pic, caption=caption), reply_markup=buttons
+        await _edit_result(
+            query, "media", media=InputMediaPhoto(failed_pic, caption=caption), reply_markup=buttons
         )
 
 
 async def _temporary_lookup_reply(message, error):
     sent = await message.reply_text(error)
     await asyncio.sleep(5)
-    return await sent.delete()
+    return await delete_panel(sent)
 
 
 async def _prompt_anilist_link(client, message):
@@ -133,33 +184,51 @@ async def anime_cmd(client: Client, message: Message):
     """Search Anime Info"""
     text = (message.text or message.caption or "").split(maxsplit=1)
     gid = message.chat.id
-    try:
-        await client.send_chat_action(gid, ChatAction.TYPING)
-    except (RPCError, OSError):
-        pass
-    user, auser = await query_identity(message)
-    if len(text) == 1:
+    group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.FORUM)
+    if group and (verified := getattr(message, "_emilia_verified_user", None)):
+        # The anonymous-admin decorator has verified the owner of this request.
+        message = copy(message)
+        message.from_user, message.sender_chat = verified, None
+    if group and (not message.from_user or message.sender_chat or message.from_user.is_bot):
+        return await personal_reply(
+            message, "Use /anime from your personal account.", start="help_anime"
+        )
+    if len(text) < 2:
+        if group:
+            return await personal_reply(
+                message, "Try /anime Frieren or /anime 52991.", start="help_anime"
+            )
         return await reply_usage(message)
+    if not group:
+        try:
+            await client.send_chat_action(gid, ChatAction.TYPING)
+        except (RPCError, OSError):
+            pass
+    user, auser = await query_identity(message)
     query = text[1]
-    vars_ = {"search": query}
-    if query.isdigit():
-        vars_ = {"id": int(query)}
+    vars_ = (
+        {"id": int(query)}
+        if query.isascii() and query.isdigit() and len(query) <= 10
+        else {"search": query}
+    )
     auth = bool(await AUTH_USERS.find_one({"id": auser}))
     result = await get_anime(
         vars_, user=auser, auth=auth, cid=gid if gid != user else None, client=client
     )
     if (error := anime_error(result)) is not None:
+        if group:
+            return await personal_reply(message, error, start="help_anime")
         return await _temporary_lookup_reply(message, error)
     title_img, finals_ = result[0], result[1]
-    buttons = await get_btns("ANIME", result=result, user=user, auth=auth, client=client)
     if await SFW_GRPS.find_one({"id": gid}) and result[2][-1] is True:
-        await client.send_photo(
-            gid,
-            no_pic[random.randint(0, 4)],
-            caption=tr("anime.this_anime_is_marked_18_and_not"),
-        )
-        return
-    await _send_lookup_photo(client, gid, user, title_img, finals_, buttons)
+        warning = tr("anime.this_anime_is_marked_18_and_not")
+        if group:
+            return await personal_reply(message, warning, start="help_anime")
+        return await client.send_photo(gid, random.choice(no_pic), caption=warning)
+    buttons = await get_btns("ANIME", result=result, user=user, auth=auth, client=client)
+    await _send_lookup_photo(
+        client, gid, user, title_img, finals_, buttons, personal=message if group else None
+    )
     if title_img not in PIC_LS:
         PIC_LS.append(title_img)
 
@@ -626,8 +695,11 @@ async def page_btn(client: Client, cq: CallbackQuery):
             sfw=True,
             client=client,
         )
-        await cq.edit_message_media(
-            InputMediaPhoto(
+        await cq.answer()
+        await _edit_result(
+            cq,
+            "media",
+            media=InputMediaPhoto(
                 no_pic[random.randint(0, 4)],
                 caption=tr("anime.this_material_is_marked_18_and_not"),
             ),
@@ -659,7 +731,7 @@ async def studio_pg_btn(client: Client, cq: CallbackQuery):
     if anime_error(result) is not None:
         return await cq.answer(tr("anime.no_more_results_available"), show_alert=True)
     msg, buttons = result[0], result[1]
-    await cq.edit_message_text(msg, reply_markup=buttons)
+    await _edit_result(cq, "text", text=msg, reply_markup=buttons)
 
 
 @callbackquery(
@@ -676,7 +748,7 @@ async def studio_ani_btn(client: Client, cq: CallbackQuery):
     if anime_error(result) is not None:
         return await cq.answer(tr("anime.no_results_available"), show_alert=True)
     msg, buttons = result[0], result[1]
-    await cq.edit_message_text(msg, reply_markup=buttons)
+    await _edit_result(cq, "text", text=msg, reply_markup=buttons)
 
 
 @callbackquery(
@@ -698,7 +770,11 @@ async def anime_btn(client: Client, cq: CallbackQuery):
         vars_, auth=authbool, user=auser, cid=cid if cid != user else None, client=client
     )
     if error := anime_error(result):
-        return await cq.edit_message_caption(error)
+        return await _edit_result(cq, "caption", caption=error)
+    if result[2][-1] is True and await SFW_GRPS.find_one({"id": cq.message.chat.id}):
+        return await _edit_lookup_photo(
+            cq, random.choice(no_pic), tr("anime.this_anime_is_marked_18_and_not"), None
+        )
     pic, msg = result[0], result[1]
     btns = await get_btns("ANIME", result=result, user=user, auth=authbool, client=client)
     await _edit_lookup_photo(cq, pic, msg, btns)
@@ -714,9 +790,9 @@ async def top_tags_btn(client: Client, cq: CallbackQuery):
     kek, gnr, page, user = cq.data.split("_")
     result = await get_top_animes(gnr, page=page, user=user)
     if error := anime_error(result):
-        return await cq.edit_message_text(error)
+        return await _edit_result(cq, "text", text=error)
     msg, buttons = result[0][0], result[1]
-    await cq.edit_message_text(msg, reply_markup=buttons)
+    await _edit_result(cq, "text", text=msg, reply_markup=buttons)
 
 
 @callbackquery(
@@ -776,7 +852,7 @@ async def nsfw_toggle_btn(client: Client, cq: CallbackQuery):
     )
     await cq.answer()
     if query[1] == "call":
-        await cq.edit_message_text(text=setting_text, reply_markup=btns)
+        await _edit_result(cq, "text", text=setting_text, reply_markup=btns)
 
 
 @callbackquery(
@@ -823,7 +899,6 @@ async def list_favourites_btn(client: Client, cq: CallbackQuery):
                 InlineKeyboardButton(
                     tr("buttons.back"),
                     callback_data=f"getusrbc_{q[3]}",
-                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -865,7 +940,7 @@ async def get_user_back_btn(client: Client, cq: CallbackQuery):
         auser = query
     result = await get_user(None, "flex", user=int(auser), display_user=query)
     if error := anime_error(result):
-        return await cq.edit_message_caption(error)
+        return await _edit_result(cq, "caption", caption=error)
     pic, msg, btns = result
     await _edit_lookup_photo(cq, pic, msg, btns)
 
@@ -920,9 +995,17 @@ async def toggle_favourites_btn(client: Client, cq: CallbackQuery):
         else:
             result = await get_studios(key, page, user=auser, auth=True, duser=user)
     if error := anime_error(result):
-        return await cq.edit_message_caption(error)
+        return await _edit_result(cq, "caption", caption=error)
+    if (
+        media == "ANIME"
+        and result[2][-1] is True
+        and await SFW_GRPS.find_one({"id": cq.message.chat.id})
+    ):
+        return await _edit_lookup_photo(
+            cq, random.choice(no_pic), tr("anime.this_anime_is_marked_18_and_not"), None
+        )
     if query[1] == "STUDIO":
-        return await cq.edit_message_text(result[0], reply_markup=result[1])
+        return await _edit_result(cq, "text", text=result[0], reply_markup=result[1])
     pic, msg = (
         (result[0], result[1])
         if query[1] == "ANIME" and len(query) == 3
@@ -980,7 +1063,7 @@ async def list_update_anilist_btn(client: Client, cq: CallbackQuery):
                 )
             ]
         )
-    await cq.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup(rows))
+    await _edit_result(cq, "reply_markup", reply_markup=InlineKeyboardMarkup(rows))
 
 
 @callbackquery(
@@ -989,8 +1072,11 @@ async def list_update_anilist_btn(client: Client, cq: CallbackQuery):
 )
 async def browse_btn(client: Client, cq: CallbackQuery):
     _, category, user = cq.data.split("_")
-    await cq.edit_message_text(
-        await browse_(category), reply_markup=_browse_keyboard(int(user), category)
+    await _edit_result(
+        cq,
+        "text",
+        text=await browse_(category),
+        reply_markup=_browse_keyboard(int(user), category),
     )
     await cq.answer()
 
@@ -1040,7 +1126,15 @@ async def update_anilist_btn(client: Client, cq: CallbackQuery):
     else:
         raise ValueError("Unsupported list media")
     if error := anime_error(result):
-        return await cq.edit_message_caption(error)
+        return await _edit_result(cq, "caption", caption=error)
+    if (
+        media == "ANIME"
+        and result[2][-1] is True
+        and await SFW_GRPS.find_one({"id": cq.message.chat.id})
+    ):
+        return await _edit_lookup_photo(
+            cq, random.choice(no_pic), tr("anime.this_anime_is_marked_18_and_not"), None
+        )
     pic, msg = (
         result[0]
         if media == "AIRING"
@@ -1055,10 +1149,7 @@ async def update_anilist_btn(client: Client, cq: CallbackQuery):
         lspage=page if query else None,
         client=client,
     )
-    try:
-        await cq.edit_message_media(InputMediaPhoto(pic, caption=msg), reply_markup=btns)
-    except (WebpageMediaEmpty, WebpageCurlFailed):
-        await cq.edit_message_media(InputMediaPhoto(failed_pic, caption=msg), reply_markup=btns)
+    await _edit_lookup_photo(cq, pic, msg, btns)
 
 
 @callbackquery(
@@ -1197,7 +1288,6 @@ async def featured_in_btn(client: Client, cq: CallbackQuery):
             InlineKeyboardButton(
                 text=tr("buttons.back"),
                 callback_data=f"page_CHARACTER_{qry}_{pg}_{auth}_{usr}",
-                style=ButtonStyle.PRIMARY,
             )
         ]
     )
@@ -1233,7 +1323,6 @@ async def featured_in_switch_btn(client: Client, cq: CallbackQuery):
                     InlineKeyboardButton(
                         text=tr("buttons.back"),
                         callback_data=bac,
-                        style=ButtonStyle.PRIMARY,
                     )
                 ]
             )
@@ -1243,7 +1332,6 @@ async def featured_in_switch_btn(client: Client, cq: CallbackQuery):
                     InlineKeyboardButton(
                         text=tr("buttons.back"),
                         callback_data=bac,
-                        style=ButtonStyle.PRIMARY,
                     ),
                     InlineKeyboardButton(text=tr("buttons.next_arrow"), callback_data=nex),
                 ]
@@ -1261,7 +1349,6 @@ async def featured_in_switch_btn(client: Client, cq: CallbackQuery):
             InlineKeyboardButton(
                 text=tr("buttons.back"),
                 callback_data=f"page_CHARACTER_{qry}_{pg}_{auth}_{user}",
-                style=ButtonStyle.PRIMARY,
             )
         ]
     )
@@ -1340,12 +1427,11 @@ async def headlines_btn(client: Client, cq: CallbackQuery):
                 InlineKeyboardButton(
                     text=tr("buttons.back"),
                     callback_data=f"settogl_call_{gid}",
-                    style=ButtonStyle.PRIMARY,
                 )
             ],
         ]
     )
-    await cq.edit_message_text(headlines_text, reply_markup=btn)
+    await _edit_result(cq, "text", text=headlines_text, reply_markup=btn)
     await cq.answer()
 
 
@@ -1429,12 +1515,13 @@ async def auto_unpin(client: Client, cq: CallbackQuery):
             InlineKeyboardButton(
                 text=tr("buttons.back"),
                 callback_data=f"headlines_malhd_{gid}",
-                style=ButtonStyle.PRIMARY,
             )
         ]
     )
-    await cq.edit_message_text(
-        tr("anime.select_a_time_for_auto_unpin"),
+    await _edit_result(
+        cq,
+        "text",
+        text=tr("anime.select_a_time_for_auto_unpin"),
         reply_markup=InlineKeyboardMarkup(btn),
     )
     await cq.answer()
@@ -1472,7 +1559,6 @@ async def change_ui_btn(client: Client, cq: CallbackQuery):
             InlineKeyboardButton(
                 text=tr("buttons.back"),
                 callback_data=f"settogl_call_{gid}",
-                style=ButtonStyle.PRIMARY,
             )
         ]
     )
@@ -1488,4 +1574,4 @@ async def change_ui_btn(client: Client, cq: CallbackQuery):
     data = await update_ui(gid, **updates)
     bl, cs = data["bl"], data["cs"]
     text = tr("anime.selected_bullet_group_selected_text_case_group", bullet=bl, text_case=cs)
-    await cq.edit_message_text(text, reply_markup=InlineKeyboardMarkup(btn))
+    await _edit_result(cq, "text", text=text, reply_markup=InlineKeyboardMarkup(btn))

@@ -120,6 +120,8 @@ async def begin(
     *,
     welcome_id=0,
     source="member",
+    guardian_id=None,
+    request_mode=None,
     rules=False,
     private_chat_id=None,
     chat_title=None,
@@ -136,6 +138,8 @@ async def begin(
         "token": secrets.token_urlsafe(12),
         "welcome_id": welcome_id,
         "source": source,
+        "guardian_id": guardian_id,
+        "request_mode": request_mode,
         "stage": mode,
         "mode": mode,
         "rules": rules,
@@ -371,6 +375,15 @@ async def remove(challenge):
             "claim_until": challenge.get("claim_until"),
         }
     )
+
+
+async def clear_guardian(challenge):
+    result = await db.captcha_challenges.update_one(
+        {"_id": challenge["_id"], "token": challenge["token"]},
+        {"$set": {"guardian_id": None}},
+    )
+    if result.matched_count:
+        challenge["guardian_id"] = None
 
 
 async def left_restricted(client, chat_id, user_id):

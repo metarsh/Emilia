@@ -2,6 +2,7 @@ import logging
 import random
 
 from ntgcalls import BaseRTCException
+from pyrogram.enums import ParseMode
 from pyrogram.errors import ChannelPrivate, FloodWait, RPCError, UserNotParticipant
 from pytgcalls import filters
 from pytgcalls.exceptions import (
@@ -28,6 +29,7 @@ from Emilia.modules.music.play import (
     _delete_old_playback_message,
     _make_stream,
     _safe_play,
+    _send_player_text,
     _stream_end_ready,
     forget_assistant_membership,
     prefetch_next,
@@ -63,21 +65,22 @@ async def _send_now_playing_message(
     chat_id, track_info, mention, prefix=tr("music.events.playing_now")
 ):
     cap = _build_caption(track_info, mention, prefix)
-    markup = _build_playback_markup(track_info, chat_id)
+    markup = _build_playback_markup(track_info)
     thumb = track_info.get("thumbnail")
-    try:
-        sent = await pgram.send_photo(
-            chat_id=chat_id,
-            photo=thumb,
-            caption=cap,
-            reply_markup=markup,
-        )
-    except (RPCError, OSError):
-        sent = await pgram.send_message(
-            chat_id=chat_id,
-            text=cap,
-            reply_markup=markup,
-        )
+    sent = None
+    if thumb:
+        try:
+            sent = await pgram.send_photo(
+                chat_id=chat_id,
+                photo=thumb,
+                caption=cap,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+        except (RPCError, OSError, ValueError) as exc:
+            LOGGER.debug("Artwork unavailable in %s: %s", chat_id, type(exc).__name__)
+    if not sent:
+        sent = await _send_player_text(chat_id, None, cap, markup)
     if sent:
         await set_playback_message_id(chat_id, sent.id)
 

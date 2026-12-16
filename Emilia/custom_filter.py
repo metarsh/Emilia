@@ -9,13 +9,13 @@ from collections.abc import Callable
 from functools import wraps
 
 import pyrogram
-from pyrogram.enums import ChatType
 from pyrogram.filters import Filter, create
 from pyrogram.handlers import CallbackQueryHandler
 
 from Emilia.application import LOGGER, pgram
 from Emilia.config import Config
 from Emilia.locales import tr
+from Emilia.ui.personal import personal_reply
 from Emilia.utils import performance
 from Emilia.utils.ads import (
     mark_pyrogram_command_message,
@@ -23,7 +23,7 @@ from Emilia.utils.ads import (
     set_ad_context,
 )
 from Emilia.utils.auth import is_dev, is_owner
-from Emilia.utils.chat_context import reset_context, restore_context
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES, reset_context, restore_context
 from Emilia.utils.client_context import bot_username
 from Emilia.utils.command_help import COMMAND_HELP, attach_command_help, reply_usage
 from Emilia.utils.command_policy import CHAT_SCOPES, check_chat_scope, enforce_rate_limit
@@ -127,12 +127,13 @@ def unified_wrapper(
                 is_dev(user_id) if access == "developer" else is_owner(user_id)
             ):
                 if hasattr(update, "reply_text"):
-                    await update.reply_text(
+                    await personal_reply(
+                        update,
                         tr(
                             "errors.developer_only"
                             if access == "developer"
                             else "errors.owner_only"
-                        )
+                        ),
                     )
                 return
             if command_name not in {"callback_query", "inline_query"}:
@@ -179,7 +180,7 @@ def unified_wrapper(
                     if command_name == "callback_query":
                         await update.answer(error_text, show_alert=True)
                     elif command_name != "inline_query":
-                        await update.reply_text(error_text)
+                        await personal_reply(update, error_text)
                 except MUTED_CHAT_ERRORS:
                     pass
                 except pyrogram.errors.RPCError as reply_error:
@@ -213,10 +214,11 @@ def unified_wrapper(
                         show_alert=True,
                     )
                 elif command_name != "inline_query":
-                    await update.reply_text(
+                    await personal_reply(
+                        update,
                         html.escape(str(e))
                         if isinstance(e, UserFacingError)
-                        else tr("custom_filter.something_went_wrong_running_that_command_the")
+                        else tr("custom_filter.something_went_wrong_running_that_command_the"),
                     )
             except MUTED_CHAT_ERRORS:
                 pass
@@ -272,7 +274,7 @@ def unified_wrapper(
 def _is_group_message(message) -> bool:
     chat = getattr(message, "chat", None)
     chat_type = getattr(chat, "type", None)
-    return chat_type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    return chat_type in GROUP_CHAT_TYPES
 
 
 def _parse_arguments(text: str) -> list[str]:
@@ -351,7 +353,7 @@ def _command_filter(
             if flt.check_bot2bot:
                 from Emilia.utils.bot2bot import bot_command_allowed
 
-                if not await bot_command_allowed(message, flt.pattern or command_name):
+                if not await bot_command_allowed(message, command_name):
                     return False
             mark_pyrogram_command_message(message, _is_group_message(message))
             return True

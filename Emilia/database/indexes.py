@@ -14,6 +14,15 @@ class IndexSpec:
 
 
 INDEXES = (
+    IndexSpec(
+        "moderation_inbox", (("bot_id", 1), ("chat_id", 1), ("open", 1), ("_id", 1)), "inbox_queue"
+    ),
+    IndexSpec(
+        "moderation_inbox",
+        (("bot_id", 1), ("chat_id", 1), ("item", 1)),
+        "inbox_open_item",
+        {"unique": True, "partialFilterExpression": {"open": True}},
+    ),
     IndexSpec("coup", (("chat_id", 1),), "chat_id_1", {"unique": True}),
     IndexSpec("chatlevels", (("user_id", 1), ("points", -1)), "user_id_1_points_-1", {}),
     IndexSpec("chatlevels", (("chat_id", 1), ("points", -1)), "chat_id_1_points_-1", {}),
@@ -121,6 +130,9 @@ INDEXES = (
         {"unique": True, "partialFilterExpression": {"first_name": {"$type": "string", "$gt": ""}}},
     ),
     IndexSpec("levels_mutations", (("expires_at", 1),), "expires_at_1", {"expireAfterSeconds": 0}),
+    IndexSpec(
+        "clone_requests", (("owner_id", 1), ("updated_at", -1)), "owner_id_1_updated_at_-1", {}
+    ),
     IndexSpec("clone", (("token", 1),), "token_1", {"unique": True}),
     IndexSpec("clone", (("bot_id", 1),), "bot_id_1", {}),
     IndexSpec("clone", (("owner_id", 1),), "owner_id_1", {}),

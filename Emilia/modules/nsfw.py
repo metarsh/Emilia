@@ -1,4 +1,3 @@
-from pyrogram.enums import ChatType
 from pyrogram.errors import ReplyMessageIdInvalid
 from pyrogram.types import ReplyParameters
 
@@ -6,6 +5,7 @@ from Emilia.config import Config
 from Emilia.custom_filter import command
 from Emilia.database.nsfw import is_nsfw_on, nsfw_off, nsfw_on
 from Emilia.locales import tr
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES
 from Emilia.utils.chat_status import is_user_admin
 from Emilia.utils.decorators import anonadmin_checker, log_to_channel
 from Emilia.utils.get_user import mention_html
@@ -81,7 +81,7 @@ async def rem_nsfw(client, message):
 
 
 async def send_nsfw_category(client, message, category, kind="gif", action_name=None):
-    if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if message.chat.type in GROUP_CHAT_TYPES:
         is_nsfw = await is_nsfw_on(message.chat.id)
         if not is_nsfw:
             return await message.reply_text(tr("nsfw.disabled"))

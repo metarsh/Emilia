@@ -8,12 +8,12 @@ from pyrogram.handlers import MessageHandler
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from Emilia.application import LOGGER
-from Emilia.database.bot2bot import add_pending_bot_command, get_bot2bot_settings
+from Emilia.database.bot2bot import add_pending_bot_command, allowed_command, get_bot2bot_settings
 from Emilia.locales import tr
 from Emilia.utils.chat_status import has_chat_permission
 from Emilia.utils.client_context import bot_id
 
-BOT2BOT_COMMANDS = {"bot2bot", "bot2botskipreview"}
+BOT2BOT_COMMANDS = {"botaccess", "bot2bot", "bot2botskipreview"}
 
 
 def message_fingerprint(message):
@@ -24,9 +24,11 @@ def message_fingerprint(message):
 
 async def bot_command_allowed(message, command_name: str) -> bool:
     sender = getattr(message, "from_user", None)
-    if not sender or not getattr(sender, "is_bot", False) or sender.id == bot_id(message._client):
+    if not sender or not getattr(sender, "is_bot", False):
         return True
 
+    if sender.id == bot_id(message._client):
+        return False
     if getattr(message, "_emilia_bot2bot_approved", False):
         return True
 
@@ -39,13 +41,27 @@ async def bot_command_allowed(message, command_name: str) -> bool:
 
     settings = await get_bot2bot_settings(chat.id)
     mode = settings["mode"]
-    if mode == "off":
+    if mode == "off" or not allowed_command(settings, sender.id, command_name):
         return False
 
     if mode == "admin":
         if not await has_chat_permission(message._client, chat.id, sender.id):
             return False
 
+    from Emilia.services.rate_limit import check_limit
+    from Emilia.utils.menu_guard import claim_tap
+
+    reply = getattr(message, "reply_to_message", None)
+    if reply and getattr(reply.from_user, "is_bot", False):
+        return False
+    if not await claim_tap(
+        chat.id, f"botcmd:{sender.id}:{message.id}", ttl=120, client=message._client
+    ):
+        return False
+    if not (
+        await check_limit(f"botcmd:{bot_id(message._client)}:{chat.id}:{sender.id}", 5, 30)
+    ).allowed:
+        return False
     if settings["skip_review"]:
         message._emilia_bot2bot_approved = True
         return True

@@ -40,8 +40,11 @@ class LocksMap(ExtendedEnum):
     voice = 30
     reaction = 31
     outsidereaction = 32
-    guestbot = 33
     emojicustom = 34
     spoiler = 35
     format = 36
     code = 37
+    rich = 38
+    checklist = 39
+    widget = 40
+    livephoto = 41

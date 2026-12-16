@@ -328,6 +328,8 @@ def render_bar(value: float, maximum: float, width: int = 10) -> str:
 
 
 def build_playlist_caption(pl: dict) -> str:
+    from html import escape
+
     title = pl.get("title", "Untitled")
     desc = pl.get("description", "")
     count = pl.get("song_count", 0)
@@ -337,14 +339,13 @@ def build_playlist_caption(pl: dict) -> str:
     mode_label = MODE_LABEL.get(mode, "Private")
 
     lines = [
-        f"**{title}**",
-        f"`•` **Songs:** {count}",
-        f"`•` **Duration:** {duration}",
-        f"`•` **Access:** {MODE_GLYPH.get(mode, '')} {mode_label}",
+        f"**{escape(title)}**",
+        "",
+        f"{count} {'track' if count == 1 else 'tracks'}   `{duration}`",
+        f"{MODE_GLYPH.get(mode, '')} {mode_label}",
     ]
-
     if desc:
-        lines.append(f"`•` **Description:** {desc}")
+        lines.extend(["", escape(desc)])
 
     plays = pl.get("plays", 0)
     likes = pl.get("likes", 0)

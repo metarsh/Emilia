@@ -20,7 +20,7 @@ from Emilia.locales import tr
 from Emilia.services.federation_import import _read_import
 from Emilia.services.telegram_jobs import enqueue
 from Emilia.utils.admins import get_user_reason as get_user
-from Emilia.utils.chat_context import effective_chat, effective_chat_id
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES, effective_chat, effective_chat_id
 from Emilia.utils.chat_status import (
     bot_has_permission,
     check_user,
@@ -184,11 +184,7 @@ async def jfed(client, message, sender_id: int = None, anon: bool = False):
             return await anon_fed(message, "joinfed")
     if not sender_id:
         sender_id = actor_user(message).id if actor_user(message) else None
-    if message.chat.type not in (
-        ChatType.GROUP,
-        ChatType.SUPERGROUP,
-        ChatType.PRIVATE,
-    ):
+    if message.chat.type not in (*GROUP_CHAT_TYPES, ChatType.PRIVATE):
         return
 
     if not await is_chat_owner(message, user_id=sender_id, silent=False):
@@ -683,7 +679,7 @@ async def fban(client, message, sender_id: int = None, anon: bool = False):
             return await anon_fed(message, "fban")
     if not sender_id:
         sender_id = actor_user(message).id if actor_user(message) else None
-    if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if message.chat.type in GROUP_CHAT_TYPES:
         fed_id = await db.get_chat_fed(message.chat.id)
         if not fed_id:
             return await message.reply_text(tr("federations.chat_not_joined"))
@@ -828,7 +824,7 @@ async def unfban(client, message, sender_id: int = None, anon: bool = False):
             return await anon_fed(message, "unfban")
     if not sender_id:
         sender_id = actor_user(message).id if actor_user(message) else None
-    if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if message.chat.type in GROUP_CHAT_TYPES:
         fed_id = await db.get_chat_fed(message.chat.id)
         if not fed_id:
             return await message.reply_text(tr("federations.chat_not_joined"))
@@ -915,7 +911,7 @@ async def finfo(client, message, sender_id: int = None, anon: bool = False):
             return await anon_fed(message, "fedinfo")
     if not sender_id:
         sender_id = actor_user(message).id if actor_user(message) else None
-    if message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if message.chat.type in GROUP_CHAT_TYPES:
         if not await is_user_admin(message, user_id=sender_id, silent=False):
             return
     fedowner = await db.get_user_owner_fed_full(sender_id)
@@ -973,7 +969,7 @@ async def finfo(client, message, sender_id: int = None, anon: bool = False):
 
 @inline(pattern=r"check_fadmins(\_(.*))")
 async def check_fadmins(client, e):
-    if e.message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if e.message.chat.type in GROUP_CHAT_TYPES:
         if not await is_user_admin(e, user_id=actor_user(e).id):
             return
     fed_id = (e.matches[0].group(1)).split("_", 1)[1]
@@ -1107,7 +1103,7 @@ async def my_feds(client, message, sender_id: int = None, anon: bool = False):
 @anonadmin_checker(named=True)
 async def set_fed_logs(client, e, sender_id: int = None, anon: bool = False):
     if not anon:
-        if e.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and not actor_user(e):
+        if e.chat.type in GROUP_CHAT_TYPES and not actor_user(e):
             return await anon_fed(e, "setfedlog")
     if not sender_id:
         sender_id = actor_user(e).id if actor_user(e) else None
@@ -1135,7 +1131,7 @@ async def set_fed_logs(client, e, sender_id: int = None, anon: bool = False):
 @anonadmin_checker(named=True)
 async def un_set_fed_log(client, e, sender_id: int = None, anon: bool = False):
     if not anon:
-        if e.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and not actor_user(e):
+        if e.chat.type in GROUP_CHAT_TYPES and not actor_user(e):
             return await anon_fed(e, "unsetfedlog")
     if not sender_id:
         sender_id = actor_user(e).id if actor_user(e) else None
@@ -1152,7 +1148,7 @@ async def un_set_fed_log(client, e, sender_id: int = None, anon: bool = False):
 
 @command("fedadmins")
 async def fedadmins_(client, e, sender_id: int = None, anon: bool = False):
-    if e.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if e.chat.type in GROUP_CHAT_TYPES:
         if not anon:
             if not actor_user(e):
                 return await anon_fed(e, "fedadmins")
@@ -1241,7 +1237,7 @@ async def fedstat(client, e, sender_id: int = None, anon: bool = False):
 
 @command(pattern="(fexport|fedexport)")
 async def fed_export___(client, e, sender_id: int = None, anon: bool = False):
-    if e.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if e.chat.type in GROUP_CHAT_TYPES:
         if not anon:
             if not actor_user(e):
                 return await anon_fed(e, "fexport")
@@ -1364,7 +1360,7 @@ async def fed_import___(client, e, sender_id: int = None, anon: bool = False):
     r_ext = os.path.splitext(r.document.file_name or "")[1].lower() if r and r.document else None
     if r_ext not in [".xml", ".json", ".csv"]:
         return await reply_usage(e)
-    if e.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if e.chat.type in GROUP_CHAT_TYPES:
         fed_id = await db.get_chat_fed(e.chat.id)
         if not fed_id:
             return await e.reply_text(tr("federations.chat_not_joined"))

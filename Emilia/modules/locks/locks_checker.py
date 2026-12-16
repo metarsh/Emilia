@@ -23,11 +23,11 @@ from Emilia.utils.chat_status import (
     member_is_present,
 )
 from Emilia.utils.client_context import bot_id
+from Emilia.utils.content_scan import scan_content
 from Emilia.utils.custom_emoji import extract_emojipack_tokens
 from Emilia.utils.forward_origin import fwd_chat, fwd_date, fwd_user
 from Emilia.utils.linked_chat import is_linked_forward
 from Emilia.utils.message_actor import actor_id, actor_user, is_anonymous_admin, sender_entity
-from Emilia.utils.reaction_updates import enforce_guestbot_lock
 from Emilia.utils.restrictions import kick_member
 
 PHONE_REGEX = re.compile(r"[\+\(]?[1-9][0-9 .\-\(\)]{8,}[0-9]")
@@ -37,6 +37,10 @@ RTL_CHAR_REGEX = re.compile(r"[\u0590-\u08FF\uFB1D-\uFDFD\uFE70-\uFEFC]")
 
 
 _MESSAGE_FIELDS = {
+    Lock.rich: "rich_message",
+    Lock.checklist: "checklist",
+    Lock.widget: "widget",
+    Lock.livephoto: "live_photo",
     Lock.album: "media_group_id",
     Lock.audio: "audio",
     Lock.button: "reply_markup",
@@ -53,7 +57,11 @@ _MESSAGE_FIELDS = {
     Lock.videonote: "video_note",
     Lock.voice: "voice",
 }
-_CONTENT_LOCKS = tuple(lock for lock in Lock if Lock.album.value <= lock.value <= Lock.voice.value)
+_CONTENT_LOCKS = tuple(
+    lock
+    for lock in Lock
+    if Lock.album.value <= lock.value <= Lock.voice.value or lock in _MESSAGE_FIELDS
+)
 _ENTITY_LOCKS = {
     Lock.spoiler: {enums.MessageEntityType.SPOILER},
     Lock.format: {
@@ -67,6 +75,7 @@ _ENTITY_LOCKS = {
 }
 
 
+@Client.on_edited_message(filters.group | filters.channel, group=4)
 @Client.on_message(
     filters.all & (filters.group | filters.channel) | filters.new_chat_members, group=4
 )
@@ -76,13 +85,14 @@ async def locks_checker(client, message):
     if not enabled:
         return
 
-    text = message.text or message.caption or ""
+    data = scan_content(message)
+    text = "\n".join(data.texts)
     for lock in _CONTENT_LOCKS:
         if lock.value not in enabled:
             continue
         field = _MESSAGE_FIELDS.get(lock)
         if field is not None:
-            matches = getattr(message, field)
+            matches = getattr(message, field, None) or field in data.kinds
         elif lock is Lock.bot:
             if await _handle_joined_bots(client, message):
                 return
@@ -121,7 +131,7 @@ async def locks_checker(client, message):
         elif lock is Lock.text:
             matches = text
         elif lock is Lock.url:
-            matches = text and await _has_disallowed_url(chat_id, message)
+            matches = await _has_disallowed_url(chat_id, message)
         else:
             continue
         if matches:
@@ -132,16 +142,10 @@ async def locks_checker(client, message):
         if packs and set(packs).difference(await _get_allowlist_cached(chat_id)):
             return await lock_action(client, message, action=Lock.emojicustom.value)
 
-    if await enforce_guestbot_lock(message, enabled):
-        return
-
     entity_locks = [lock for lock in _ENTITY_LOCKS if lock.value in enabled]
     if entity_locks:
-        types = {
-            entity.type for entity in (*(message.entities or ()), *(message.caption_entities or ()))
-        }
         for lock in entity_locks:
-            if _ENTITY_LOCKS[lock] & types:
+            if any(kind.name.lower() in data.kinds for kind in _ENTITY_LOCKS[lock]):
                 return await lock_action(client, message, action=lock.value)
 
 

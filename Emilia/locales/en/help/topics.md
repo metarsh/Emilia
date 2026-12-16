@@ -4,6 +4,14 @@ title = "Topics"
 
 # Topics
 
+**In a private chat**
+
+- `/mytopics`: Create or open a private topic.
+- `/mytopics reset anime`: Forget a broken shortcut. Use groups, anime, music or bots. This keeps your conversation.
+- `/botsetup`: Bot owners can enable topics and Guardian or sync the group command menu.
+
+**In a group**
+
 I can help you create, rename, close, and reopen forum topics in your group.
 
 These commands work in a group with Topics enabled. Send them in that group; you and I need Manage topics rights.

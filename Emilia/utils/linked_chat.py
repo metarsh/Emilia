@@ -1,6 +1,7 @@
 from pyrogram.enums import ChatType
 
 from Emilia.utils.cache import linked_chat_cache
+from Emilia.utils.chat_context import SUPERGROUP_CHAT_TYPES
 from Emilia.utils.client_context import bot_id
 
 
@@ -13,7 +14,7 @@ async def get_linked_channel(client, chat_id: int, *, fresh=False):
     chat = await client.get_chat(chat_id)
     linked_id = (
         chat.linked_chat.id
-        if chat.type == ChatType.SUPERGROUP
+        if chat.type in SUPERGROUP_CHAT_TYPES
         and chat.linked_chat
         and chat.linked_chat.type == ChatType.CHANNEL
         else None
@@ -27,7 +28,7 @@ def is_channel_auto_forward(message) -> bool:
         message
         and message.automatic_forward
         and message.sender_chat
-        and message.chat.type == ChatType.SUPERGROUP
+        and message.chat.type in SUPERGROUP_CHAT_TYPES
         and message.sender_chat.type == ChatType.CHANNEL
     )
 

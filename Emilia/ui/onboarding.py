@@ -10,7 +10,7 @@ from pyrogram.types import LinkPreviewOptions
 
 from Emilia.locales import tr
 
-from .keyboard import callback, keyboard, link
+from .keyboard import callback, compact_label, disabled, keyboard, link
 from .message import Screen, card_text, expandable, public_web_url
 
 DEFAULT_PORTRAIT_URL = (
@@ -100,12 +100,10 @@ def _state(enabled: bool) -> str:
 
 
 def _setup_lines(group: str, values: SetupValues) -> str:
-    welcome = f"{escape(_option_label(SetupOption.WELCOME))} · {escape(_state(values.welcome))}"
-    antiflood = (
-        f"{escape(_option_label(SetupOption.ANTIFLOOD))} · {escape(_state(values.antiflood))}"
-    )
-    captcha = f"{escape(_option_label(SetupOption.CAPTCHA))} · {escape(_state(values.captcha))}"
-    return f"{escape(tr('ui.group', group=group))}\n{welcome}  |  {antiflood}\n{captcha}"
+    lines = [escape(group)]
+    for option in SetupOption:
+        lines.append(f"{escape(_option_label(option))}: {escape(_state(getattr(values, option)))}")
+    return "\n".join(lines)
 
 
 def setup_data(chat_id: int, baseline: SetupValues, draft: SetupValues, action: str) -> str:
@@ -119,7 +117,7 @@ def quick_setup(group: str, chat_id: int, baseline: SetupValues, draft: SetupVal
         tr("ui.setup.explain.captcha"),
         tr("ui.setup.explain.scope"),
     )
-    text = card_text(tr("ui.setup.title"), _setup_lines(group, draft), details)
+    text = card_text(tr("ui.setup.title"), escape(group), details)
     choices = []
     for option in SetupOption:
         enabled = getattr(draft, option.value)
@@ -132,15 +130,17 @@ def quick_setup(group: str, chat_id: int, baseline: SetupValues, draft: SetupVal
     return Screen(
         text,
         keyboard(
+            (choices[0], choices[1]),
+            (choices[2],),
             (
                 callback(
                     tr("ui.setup.apply"),
                     setup_data(chat_id, baseline, draft, "apply"),
                     style=ButtonStyle.PRIMARY,
-                ),
+                )
+                if baseline != draft
+                else disabled(tr("ui.setup.apply")),
             ),
-            (choices[0], choices[1]),
-            (choices[2],),
             (callback(tr("ui.setup.skip"), "help:start"),),
         ),
     )
@@ -191,7 +191,7 @@ def pending_verifications(items, page, has_next):
     rows = []
     for item in items:
         label = " ".join((item.get("chat_title") or "").split()) or str(item["chat_id"])
-        rows.append((callback(label[:48], f"verify:resume:{item['token']}"),))
+        rows.append((callback(compact_label(label), f"verify:resume:{item['token']}"),))
     nav = []
     if page:
         nav.append(callback("←", f"verify:list:{page - 1}"))

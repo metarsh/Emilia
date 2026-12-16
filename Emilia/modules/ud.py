@@ -1,3 +1,5 @@
+from urllib.parse import quote
+
 from pyrogram.errors import ChatWriteForbidden
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -47,32 +49,31 @@ async def ud_command(client, message):
         await message.reply_text(reply_text)
 
 
+async def definition_for(word):
+    escaped = quote(word, safe="")
+    response = await get(f"https://api.dictionaryapi.dev/api/v2/entries/en/{escaped}")
+    if response.status == 404:
+        return None
+    response.raise_for_status()
+    try:
+        return response.json()[0]["meanings"][0]["definitions"][0]["definition"]
+    except (TypeError, IndexError, KeyError):
+        return None
+
+
 @command("define", disable=True)
 async def define_command(client, message):
     args = (message.text or "").split(maxsplit=1)
     if len(args) < 2:
         return await reply_usage(message)
 
-    user_input = args[1]
-    url = f"https://api.dictionaryapi.dev/api/v2/entries/en/{user_input}"
-    response = await get(url)
-
-    try:
-        data = response.json()[0]
-        meanings = data.get("meanings")
-        if meanings:
-            definition = meanings[0].get("definitions")[0].get("definition")
-            if definition:
-                await message.reply_text(
-                    tr(
-                        "ud.define_command_user_input_definition",
-                        user_input=user_input.capitalize(),
-                        definition=definition,
-                    )
-                )
-                return
-
-    except (TypeError, IndexError, KeyError):
-        pass
-
-    await message.reply_text(tr("ud.no_results_found"))
+    definition = await definition_for(args[1])
+    if not definition:
+        return await message.reply_text(tr("ud.no_results_found"))
+    await message.reply_text(
+        tr(
+            "ud.define_command_user_input_definition",
+            user_input=args[1].capitalize(),
+            definition=definition,
+        )
+    )

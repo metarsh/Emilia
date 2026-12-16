@@ -16,6 +16,7 @@ from Emilia.locales import tr
 from Emilia.services.clones import get_clone_info_by_bot_id
 from Emilia.services.outbound import OutboundBusy, delivery_slot
 from Emilia.utils.client_context import bot_id
+from Emilia.utils.rich_content import restore, snapshot
 
 LOGGER = logging.getLogger(__name__)
 _RECIPIENTS = {
@@ -44,6 +45,12 @@ async def run_broadcast(client, job):
     source = await client.get_messages(data["chat_id"], data["source_id"])
     if not source or source.empty:
         return False
+    article = None
+    if source.rich_message:
+        try:
+            article = restore(snapshot(source.rich_message))
+        except ValueError:
+            return False
     for target in data["targets"]:
         progress = dict(state.get(target, {}))
         if progress.get("finished"):
@@ -69,7 +76,10 @@ async def run_broadcast(client, job):
             try:
                 async with delivery_slot(key, peer, "broadcast", max_wait=1):
                     await job.save(**{target: {**progress, "inflight": peer}})
-                    await source.copy(peer)
+                    if article is not None:
+                        await client.send_rich_message(peer, rich_message=article)
+                    else:
+                        await source.copy(peer)
             except (OutboundBusy, FloodWait):
                 await job.save(**{target: progress})
                 raise

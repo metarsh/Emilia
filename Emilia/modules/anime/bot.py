@@ -26,6 +26,7 @@ from Emilia.ui.help import guide_detail
 from Emilia.utils.allowlist import is_telegram_invite_url
 from Emilia.utils.anime import AUTH_USERS
 from Emilia.utils.cb_token import stash, unstash
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES
 from Emilia.utils.chat_status import has_chat_permission
 from Emilia.utils.client_context import bot_name, bot_username
 from Emilia.utils.command_help import reply_usage
@@ -129,7 +130,7 @@ async def _connection_picker(message, action):
 
 async def _set_channel_connection(client, message, peer, action, *, from_picker=False):
     chat = await client.get_chat(peer)
-    if chat.type not in (ChatType.CHANNEL, ChatType.GROUP, ChatType.SUPERGROUP):
+    if chat.type not in (ChatType.CHANNEL, *GROUP_CHAT_TYPES):
         return await message.reply_text(tr("errors.group_only"))
     target = chat.id
     if not await has_chat_permission(client, target, message.from_user.id, owner=True):

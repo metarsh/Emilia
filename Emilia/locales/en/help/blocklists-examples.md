@@ -1,4 +1,5 @@
 +++
+button = "Examples"
 title = "Blocklist examples"
 hidden = true
 +++

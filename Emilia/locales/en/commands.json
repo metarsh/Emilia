@@ -449,6 +449,21 @@
     "example": "/bot2botskipreview off",
     "usage": "/bot2botskipreview [on|off]"
   },
+  "Emilia.modules.bot2bot.bot_access": {
+    "description": "Allow or clear specific commands for another bot when /bot2bot is in trusted mode.",
+    "example": "/botaccess @otherbot ping anime",
+    "usage": "/botaccess <@bot|id> <command...|off>"
+  },
+  "Emilia.modules.bot_setup.bot_setup": {
+    "description": "Inspect or update Telegram bot settings such as topics, Guardian mode, and managed bots. Owner only.",
+    "example": "/botsetup",
+    "usage": "/botsetup [callbacks]"
+  },
+  "Emilia.modules.bot_setup.my_topics": {
+    "description": "Create, open, or reset your private chat topics with the bot.",
+    "example": "/mytopics",
+    "usage": "/mytopics [reset <groups|anime|music|bots>]"
+  },
   "Emilia.modules.carbon.carbon_image": {
     "description": "Create a code image; provide code or reply to text, a caption, or a UTF-8 document.",
     "example": "/carbon print(1 + 1)",
@@ -475,9 +490,9 @@
     "usage": "/broadcast <-all|-users|-chats>"
   },
   "Emilia.modules.clone.clone_bot": {
-    "description": "Register and start your bot.",
-    "example": "/clone YOUR_BOT_TOKEN",
-    "usage": "/clone <token>"
+    "description": "Create or resume a Telegram-managed Emilia bot.",
+    "example": "/clone",
+    "usage": "/clone"
   },
   "Emilia.modules.clone.clone_payments_list": {
     "description": "List recent clone payments on the main bot.",
@@ -504,6 +519,11 @@
     "example": "/mybots",
     "usage": "/mybots"
   },
+  "Emilia.modules.clone.pay_support": {
+    "description": "Show Telegram Stars payment and clone-slot support information.",
+    "example": "/paysupport",
+    "usage": "/paysupport"
+  },
   "Emilia.modules.clone.refund_star": {
     "description": "Refund a recorded clone payment and remove its slot grant on the main bot.",
     "example": "/refundstar PAYMENT_ID",
@@ -513,6 +533,26 @@
     "description": "Set the start picture by URL or replied photo. Only the clone owner may use it.",
     "example": "/setstartpic https://example.com/photo.png",
     "usage": "/setstartpic [image_url]"
+  },
+  "Emilia.modules.community_tools.community_groups": {
+    "description": "Privately list managed groups in the same Telegram community.",
+    "example": "/community",
+    "usage": "/community [page] | /community copy GROUP_ID"
+  },
+  "Emilia.modules.community_tools.community_poll": {
+    "description": "Start a poll or quiz using vertical bars between choices; admins only.",
+    "example": "/poll Next event? | Movie | Game",
+    "usage": "/poll|/quiz|/voteplay|/anipoll|/watchparty|/suggest <options separated by |> or /votemute by reply"
+  },
+  "Emilia.modules.community_tools.member_tag": {
+    "description": "View, set, or remove a group member tag.",
+    "example": "/tag Artist",
+    "usage": "/tag [user] <label> | /untag [user] | /tags [user]"
+  },
+  "Emilia.modules.community_tools.suggested_post_decision": {
+    "description": "Reply to a suggested post in a channel's direct messages chat to approve or decline it.",
+    "example": "/approvepost",
+    "usage": "/approvepost [delay] | /declinepost [reason]"
   },
   "Emilia.modules.connection.allow_connection.allow_connection": {
     "description": "Show or change whether members may connect to the group.",
@@ -799,6 +839,11 @@
     "example": "/goodbye on",
     "usage": "/goodbye [on|off]"
   },
+  "Emilia.modules.greetings.group_onboarding.settings_command": {
+    "description": "Open the group's settings panel privately, or manage your recent groups in private chat.",
+    "example": "/settings",
+    "usage": "/settings"
+  },
   "Emilia.modules.greetings.reset_goodbye.ResetGoodbye": {
     "description": "Restore the default goodbye.",
     "example": "/resetgoodbye",
@@ -822,7 +867,7 @@
   "Emilia.modules.greetings.welcome.Welcome": {
     "description": "Preview the welcome or toggle it; noformat shows its saved source.",
     "example": "/welcome on",
-    "usage": "/welcome [on|off|noformat]"
+    "usage": "/welcome [on|off|public|private|both|noformat]"
   },
   "Emilia.modules.help.help_command": {
     "description": "Open help in private, or get a link from a group. Use a page name or slug.",
@@ -1328,6 +1373,21 @@
     "description": "Add a random reaction to your message or the message you reply to.",
     "example": "/react",
     "usage": "/react"
+  },
+  "Emilia.modules.report.inbox.appeal": {
+    "description": "Send a private appeal to the group admins.",
+    "example": "/appeal -1001234567890 Please review my restriction.",
+    "usage": "/appeal <group ID> <reason>"
+  },
+  "Emilia.modules.report.inbox.appeal_link": {
+    "description": "Get the group's appeal link.",
+    "example": "/appeallink",
+    "usage": "/appeallink"
+  },
+  "Emilia.modules.report.inbox.inbox": {
+    "description": "Review reports and appeals privately.",
+    "example": "/inbox",
+    "usage": "/inbox"
   },
   "Emilia.modules.report.report.report": {
     "description": "Reply to a message to report it. You can also mention @admin or @admins in a reply.",

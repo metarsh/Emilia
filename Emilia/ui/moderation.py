@@ -1,13 +1,12 @@
 """Group picker, settings, and blocklist cards."""
 
 from html import escape
-from textwrap import shorten
 
 from pyrogram.enums import ButtonStyle
 
 from Emilia.locales import tr
 
-from .keyboard import callback, keyboard
+from .keyboard import callback, compact_label, keyboard
 from .message import Screen, card_text
 from .onboarding import SetupOption, SetupValues
 
@@ -26,7 +25,7 @@ def _pager(page: int, total: int, prefix: str):
 
 def group_picker(groups: list[tuple[int, str]], page: int, total: int) -> Screen:
     rows = [
-        (callback(shorten(title, width=32, placeholder="…") or str(chat_id), f"gs:{chat_id}:open"),)
+        (callback(compact_label(title) or str(chat_id), f"gs:{chat_id}:open"),)
         for chat_id, title in groups
     ]
     intro = escape(tr("ui.settings.add_group" if groups else "ui.settings.intro"))
@@ -58,19 +57,12 @@ def group_settings(group: str, chat_id: int, values: SetupValues, count: int) ->
     flood_label = tr("ui.setup.option.antiflood")
     captcha_label = tr("ui.setup.option.captcha")
     blocklist_label = tr("ui.settings.blocklist")
-    status = "\n".join(
-        (
-            tr("ui.group", group=group),
-            f"{welcome_label} · {welcome}  |  {captcha_label} · {captcha}",
-            f"{flood_label} · {antiflood}  |  {blocklist_label} · {_count_text(count)}",
-        )
-    )
 
     def toggle(option: SetupOption, label: str, state: str, enabled: bool):
         return callback(f"{label}: {state}", f"gs:{chat_id}:toggle:{option}:{int(not enabled)}")
 
     return Screen(
-        card_text(title, escape(status)),
+        card_text(title, escape(group), _count_text(count) if count >= 1000 else ""),
         keyboard(
             (
                 toggle(SetupOption.WELCOME, welcome_label, welcome, values.welcome),
@@ -78,7 +70,10 @@ def group_settings(group: str, chat_id: int, values: SetupValues, count: int) ->
             ),
             (
                 toggle(SetupOption.ANTIFLOOD, flood_label, antiflood, values.antiflood),
-                callback(blocklist_label, f"gs:{chat_id}:review"),
+                callback(
+                    f"{blocklist_label} ({count})" if count < 1000 else blocklist_label,
+                    f"gs:{chat_id}:review",
+                ),
             ),
             (callback(tr("buttons.back"), "gs:groups:0"),),
         ),

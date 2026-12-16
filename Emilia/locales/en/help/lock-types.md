@@ -32,6 +32,10 @@ Use these names with `/lock` and `/unlock` to choose what to restrict. Message-c
 - `contact`: Shared contacts.
 - `location`: Shared locations.
 - `poll`: Polls.
+- `rich`: Telegram articles.
+- `checklist`: Checklists.
+- `livephoto`: Live photos.
+- `widget`: Interactive widgets.
 - `emojigame`: Telegram mini games such as dice, bowling, or darts.
 - `game`: Games sent by bots.
 - `emojicustom`: Custom emoji. Use `/allowlist` to allow trusted packs.
@@ -47,7 +51,6 @@ Use these names with `/lock` and `/unlock` to choose what to restrict. Message-c
 
 - `bot`: Kick newly added bots, unless an admin added them.
 - `inline`: Messages sent through inline bots such as @gif or @pic.
-- `guestbot`: Messages sent through Telegram guest bots. Allowlist trusted guest bots if needed.
 - `forward`: All forwarded messages.
 - `forwardbot`: Messages originally sent by a bot.
 - `forwardchannel`: Messages originally sent by a channel.

@@ -51,7 +51,7 @@ async def warn_checker(client, message, user, warning_id, silent=False):
                 await message.reply_text(tr("errors.supergroup_only"))
                 return WarningOutcome("WARN_RECORDED", count, limit)
             mode = WarnModeMap.Kick
-        event, text_key = await _punish(client, chat, user.id, mode, duration)
+        event, text_key, until = await _punish(client, chat, user.id, mode, duration)
         await remove_warn_batch(chat.id, user.id, [warn["_id"] for warn in history])
 
     if not silent:
@@ -60,6 +60,11 @@ async def warn_checker(client, message, user, warning_id, silent=False):
             details = details[:7000].decode("utf-16-le", errors="ignore") + "…"
         else:
             details = details.decode("utf-16-le")
+        until_line = (
+            f'Until <tg-time unix="{int(until.timestamp())}">{until:%d %b %H:%M %Z}</tg-time>\n'
+            if until
+            else ""
+        )
         await message.reply_text(
             tr(
                 text_key,
@@ -67,6 +72,7 @@ async def warn_checker(client, message, user, warning_id, silent=False):
                 warnlimit=limit,
                 user_mention=user.mention(style=ParseMode.HTML),
             )
+            + until_line
             + html.escape(details),
             parse_mode=ParseMode.HTML,
         )
@@ -76,19 +82,19 @@ async def warn_checker(client, message, user, warning_id, silent=False):
 async def _punish(client, chat, user_id, mode, duration):
     if mode == WarnModeMap.Ban:
         await client.ban_chat_member(chat.id, user_id)
-        return "WARN_BAN", "warn_checker.s_warnings_banned"
+        return "WARN_BAN", "warn_checker.s_warnings_banned", None
     if mode == WarnModeMap.Kick:
         await kick_member(client, chat.id, user_id, chat_type=chat.type)
-        return "WARN_KICK", "warn_checker.s_warnings_kicked"
+        return "WARN_KICK", "warn_checker.s_warnings_kicked", None
     if mode == WarnModeMap.Mute:
         await restrict_member(chat.id, user_id, client=client)
-        return "WARN_MUTE", "warn_checker.s_warnings_muted"
+        return "WARN_MUTE", "warn_checker.s_warnings_muted", None
 
     if not isinstance(duration, int) or not 60 <= duration < 366 * 86400:
         raise ValueError("Invalid stored warning duration")
     until = datetime.now(UTC) + timedelta(seconds=duration)
     if mode == WarnModeMap.Tban:
         await client.ban_chat_member(chat.id, user_id, until_date=until)
-        return "WARN_TEMP_BAN", "warn_checker.s_warnings_temporarily_banned"
+        return "WARN_TEMP_BAN", "warn_checker.s_warnings_temporarily_banned", until
     await restrict_member(chat.id, user_id, until_date=until, client=client)
-    return "WARN_TEMP_MUTE", "warn_checker.s_warnings_temporarily_muted"
+    return "WARN_TEMP_MUTE", "warn_checker.s_warnings_temporarily_muted", until

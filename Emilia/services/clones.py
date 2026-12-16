@@ -9,6 +9,7 @@ from pymongo.errors import DuplicateKeyError
 from Emilia.application import LOGGER, db
 from Emilia.config import Config
 from Emilia.services.clone_runtime import _remove_session_files, clone_manager, finish_cleanup
+from Emilia.services.managed_bots import credential_ref
 
 _INSTANCE = secrets.token_hex(16)
 
@@ -152,8 +153,9 @@ async def _rollback(bot_id, previous, *, acquired, token):
 
 
 async def register_clone(
-    owner_id: int, token: str, bot_id: int, validator, *, restart=False
+    owner_id: int, token: str, bot_id: int, validator, *, restart=False, managed=False
 ) -> tuple[str, str | None, str | None]:
+    stored = credential_ref(token) if managed else token
     ok, reason, me = await validator(token)
     if not ok:
         return ("invalid" if reason == "invalid" else "error"), None, None
@@ -165,6 +167,8 @@ async def register_clone(
         previous = await db.clone.find_one({"_id": bot_id})
         if previous and previous.get("owner_id") != owner_id:
             return "owned", None, None
+        if previous and previous["token"].startswith("managed:") and not managed:
+            return "busy", None, None
         if previous and previous.get("status") == "deleting":
             return "busy", None, None
         acquired = False
@@ -187,7 +191,7 @@ async def register_clone(
                     {
                         "_id": bot_id,
                         "owner_id": owner_id,
-                        "token": token,
+                        "token": stored,
                         "status": "starting",
                         "created_at": now,
                         "lease": {
@@ -197,14 +201,14 @@ async def register_clone(
                     }
                 )
                 acquired = True
-            replacing = previous and previous["token"] != token
+            replacing = previous and previous["token"] != stored
             if replacing or restart:
                 await clone_manager._stop_clone(bot_id)
                 if replacing:
                     _remove_session_files(bot_id)
             result = await db.clone.update_one(
                 {"_id": bot_id, "lease.owner": _INSTANCE},
-                {"$set": {"token": token, "status": "starting"}},
+                {"$set": {"token": stored, "status": "starting"}},
             )
             if not result.matched_count:
                 raise RuntimeError("Clone lease was lost before start")
@@ -220,7 +224,7 @@ async def register_clone(
             return "success", username, name
         except (Exception, asyncio.CancelledError) as exc:
             if previous is None or reserved or acquired:
-                await finish_cleanup(_rollback(bot_id, previous, acquired=acquired, token=token))
+                await finish_cleanup(_rollback(bot_id, previous, acquired=acquired, token=stored))
             if isinstance(exc, asyncio.CancelledError):
                 raise
             if isinstance(exc, DuplicateKeyError):
@@ -253,6 +257,7 @@ async def delete_clone(bot_id: int, *, owner_id: int | None = None) -> bool:
             for collection in (db.users, db.chats):
                 await collection.update_many({"bot_ids": bot_id}, {"$pull": {"bot_ids": bot_id}})
             await db.startpic.delete_many({"bot_id": bot_id})
+            await db.clone_requests.delete_one({"_id": bot_id, "owner_id": doc["owner_id"]})
             removed = await db.clone.delete_one({"_id": bot_id, "lease.owner": _INSTANCE})
             if not removed.deleted_count:
                 return False

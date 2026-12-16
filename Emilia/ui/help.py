@@ -8,7 +8,7 @@ from Emilia.locales import tr
 from Emilia.locales.help import HELP_PAGES, HelpPage
 from Emilia.utils.help_rendering import _lines_outside_code, _sections
 
-from .keyboard import callback, keyboard, link
+from .keyboard import callback, disabled, keyboard, link
 from .message import Screen, card_text
 
 COLUMNS = 3
@@ -70,9 +70,13 @@ def directory(page: int = 0, *, missing: bool = False) -> Screen:
     nav = []
     if page:
         nav.append(callback("←", f"help:index:{page - 1}"))
+    else:
+        nav.append(disabled("←"))
     nav.append(callback(tr("buttons.back"), "help:start"))
     if page + 1 < total:
         nav.append(callback("→", f"help:index:{page + 1}"))
+    else:
+        nav.append(disabled("→"))
     line = escape(tr("ui.help.page", page=page + 1, total=total))
     if missing:
         line += f"\n{escape(tr('ui.help.unknown'))}"
@@ -139,7 +143,7 @@ def guide_detail(
         )
         for slug in page.children
     ]
-    columns = 3 if len(buttons) == 3 and all(len(button.text) <= 10 for button in buttons) else 2
+    columns = 3 if len(buttons) == 3 and all(len(button.text) <= 8 for button in buttons) else 2
     rows = [tuple(buttons[index : index + columns]) for index in range(0, len(buttons), columns)]
     if back is None:
         back = f"help:guide:{origin}:{'.'.join(trail)}" if trail else f"help:index:{origin}"

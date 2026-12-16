@@ -16,6 +16,8 @@ services:
       - ALL
     environment:
       TOKEN: ${TOKEN:-}
+      MINI_APP_URL: ${MINI_APP_URL:-}
+      MINI_APP_PORT: ${MINI_APP_PORT:-8080}
       API_ID: ${API_ID:-}
       API_HASH: ${API_HASH:-}
       OWNER_ID: ${OWNER_ID:-}
@@ -49,6 +51,8 @@ services:
       - sessions:/app/sessions
       - state:/app/state
       - downloads:/app/downloads
+    ports:
+      - "127.0.0.1:${MINI_APP_HOST_PORT:-18087}:${MINI_APP_PORT:-8080}"
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=512m,mode=1777
       - /home/emilia/.cache:rw,nosuid,nodev,size=128m,uid=1000,gid=1000

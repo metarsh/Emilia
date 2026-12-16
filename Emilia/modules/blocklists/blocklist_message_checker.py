@@ -10,6 +10,7 @@ from Emilia.modules.blocklists.checker import blocklist_action
 from Emilia.utils.allowlist import extract_message_urls
 from Emilia.utils.chat_status import can_restrict_member, get_chat_member_cached, member_is_admin
 from Emilia.utils.client_context import bot_id
+from Emilia.utils.content_scan import scan_content
 from Emilia.utils.custom_emoji import extract_emojipack_tokens, is_emojipack_token
 from Emilia.utils.message_actor import actor_id, actor_user, is_anonymous_admin, sender_entity
 
@@ -32,6 +33,7 @@ def _get_compiled_patterns(items: tuple[str, ...]):
     )
 
 
+@Client.on_edited_message(filters.group, group=3)
 @Client.on_message(filters.all & filters.group, group=3)
 async def blocklist_checker(client, message):
     if sender_entity(message) is None:
@@ -81,6 +83,9 @@ async def _match_blocklist(client, message, blocklist_items):
                     return f"{block_char}*"
 
         elif star_position + 1 < len(item) and item[star_position + 1] == ".":
+            suffix = item[star_position + 1 :]
+            if any(name.endswith(suffix) for name in scan_content(message).filenames):
+                return f"*{suffix}"
             if message.document or message.animation:
                 extensions = item[star_position + 1 :]
                 file_name = None
@@ -100,4 +105,7 @@ async def _match_blocklist(client, message, blocklist_items):
 
 
 def extract_text(message) -> str:
-    return message.text or message.caption or (message.sticker.emoji if message.sticker else None)
+    data = scan_content(message)
+    return "\n".join((*data.texts, *data.links)) or (
+        message.sticker.emoji if message.sticker else ""
+    )

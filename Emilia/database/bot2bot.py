@@ -10,10 +10,13 @@ pending = db.bot2bot_pending
 
 
 async def get_bot2bot_settings(chat_id: int):
-    doc = await settings.find_one({"chat_id": chat_id}, {"_id": 0, "mode": 1, "skip_review": 1})
+    doc = await settings.find_one(
+        {"chat_id": chat_id}, {"_id": 0, "mode": 1, "skip_review": 1, "allowed": 1}
+    )
     if not doc:
         return {"mode": "off", "skip_review": False}
     return {
+        "allowed": doc.get("allowed", {}),
         "mode": doc.get("mode", "off"),
         "skip_review": bool(doc.get("skip_review", False)),
     }
@@ -77,3 +80,15 @@ async def consume_pending_bot_command(token, *, chat_id, client_bot_id, review_m
             "expires_at": {"$gt": datetime.now(UTC)},
         }
     )
+
+
+async def set_bot_access(chat_id, user_id, commands):
+    field = f"allowed.{user_id}"
+    update = {"$set": {field: commands}} if commands else {"$unset": {field: ""}}
+    await atomic_upsert(settings, {"chat_id": chat_id}, update)
+
+
+def allowed_command(settings, sender_id, command):
+    if settings["mode"] != "trusted":
+        return True
+    return command.lower() in settings.get("allowed", {}).get(str(sender_id), [])

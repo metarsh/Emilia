@@ -1,4 +1,8 @@
+from pyrogram.enums import ChatType
 from pyrogram.types import CallbackQuery, Chat, Message
+
+GROUP_CHAT_TYPES = (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.FORUM)
+SUPERGROUP_CHAT_TYPES = (ChatType.SUPERGROUP, ChatType.FORUM)
 
 
 def origin_message(event: Message | CallbackQuery) -> Message | None:

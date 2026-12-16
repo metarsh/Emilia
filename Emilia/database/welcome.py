@@ -41,10 +41,10 @@ async def _greeting_flag(chat_id, field, default):
     return doc.get(field, default) if doc else default
 
 
-async def SetWelcome(chat_id, Content, Text, DataType):
+async def SetWelcome(chat_id, Content, Text, DataType, *, private=False):
     await _set_greeting(
         chat_id,
-        "welcome",
+        "private_welcome" if private else "welcome",
         Content,
         Text,
         DataType,
@@ -52,8 +52,45 @@ async def SetWelcome(chat_id, Content, Text, DataType):
     )
 
 
-async def UnSetWelcome(chat_id):
-    await _unset_greeting(chat_id, "welcome")
+async def UnSetWelcome(chat_id, *, private=False):
+    await _unset_greeting(chat_id, "private_welcome" if private else "welcome")
+
+
+async def set_welcome_audience(chat_id, audience):
+    if audience not in {"public", "private", "both"}:
+        raise ValueError("Unknown welcome audience")
+    await atomic_upsert(
+        welcome, {"chat_id": chat_id}, {"$set": {"welcome": True, "welcome_audience": audience}}
+    )
+
+
+async def welcome_delivery(chat_id):
+    doc = (
+        await welcome.find_one(
+            {"chat_id": chat_id},
+            {
+                "welcome": 1,
+                "welcome_audience": 1,
+                "welcome_message": 1,
+                "private_welcome_message": 1,
+            },
+        )
+        or {}
+    )
+
+    def greeting(key):
+        saved = doc.get(key)
+        if saved and "text" in saved:
+            return saved.get("content"), saved["text"], saved.get("data_type")
+        return None
+
+    public = greeting("welcome_message")
+    return (
+        doc.get("welcome", True),
+        doc.get("welcome_audience", "public"),
+        public,
+        greeting("private_welcome_message") or public,
+    )
 
 
 async def GetWelcome(chat_id):

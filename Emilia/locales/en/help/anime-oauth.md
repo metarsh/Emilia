@@ -1,4 +1,5 @@
 +++
+button = "AniList"
 title = "AniList account"
 hidden = true
 anime = true

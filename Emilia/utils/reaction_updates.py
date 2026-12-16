@@ -1,13 +1,9 @@
-import re
-
 from pyrogram.enums import ChatMemberStatus
 
 from Emilia.database.approval import is_approved
-from Emilia.database.blocklists import get_blocklist
 from Emilia.database.federations import get_chat_fed, get_fban_user
 from Emilia.database.locks import get_allowlist, get_locks
 from Emilia.modules.locks import lock_map
-from Emilia.utils.allowlist import sender_is_allowlisted
 from Emilia.utils.chat_status import (
     _perm,
     _status,
@@ -18,7 +14,6 @@ from Emilia.utils.chat_status import (
 
 REACTION_LOCK = lock_map.LocksMap.reaction.value
 OUTSIDE_REACTION_LOCK = lock_map.LocksMap.outsidereaction.value
-GUESTBOT_LOCK = lock_map.LocksMap.guestbot.value
 
 
 async def _is_chat_member(client, chat_id: int, user_id: int) -> bool:
@@ -92,33 +87,3 @@ async def _handle_message_reaction(client, reaction_update):
 async def _require_success(operation):
     if not await operation:
         raise RuntimeError("Telegram did not complete the reaction removal")
-
-
-async def enforce_guestbot_lock(message, locks):
-    if GUESTBOT_LOCK not in locks or not (
-        message.guest_bot_caller_user or message.guest_bot_caller_chat
-    ):
-        return False
-    bot = message.from_user if message.from_user and message.from_user.is_bot else message.via_bot
-    allowlist = await get_allowlist(message.chat.id)
-    if sender_is_allowlisted(bot, allowlist):
-        return False
-    await message.delete()
-    return True
-
-
-async def _handle_guest_message(client, message):
-    locks = await get_locks(message.chat.id)
-    if await enforce_guestbot_lock(message, locks):
-        return
-    text = message.text or message.caption or ""
-    if not text:
-        return
-    for item in await get_blocklist(message.chat.id):
-        trigger = item.get("blocklist_text")
-        if not trigger or trigger.startswith("emojipack:"):
-            continue
-        pattern = r"(?: |^|[^\w])" + re.escape(trigger) + r"(?: |$|[^\w])"
-        if re.search(pattern, text, flags=re.IGNORECASE):
-            await message.delete()
-            return

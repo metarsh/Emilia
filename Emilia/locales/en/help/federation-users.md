@@ -1,6 +1,6 @@
 +++
 title = "Federation user commands"
-button = "User Commands"
+button = "User commands"
 hidden = true
 +++
 

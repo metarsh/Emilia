@@ -3,7 +3,7 @@ import io
 from json import JSONDecodeError
 
 from bson import ObjectId
-from pyrogram.enums import ButtonStyle, ChatType, MessageEntityType
+from pyrogram.enums import ButtonStyle, MessageEntityType
 
 from Emilia.application import LOGGER, db
 from Emilia.config import Config
@@ -13,7 +13,7 @@ from Emilia.database.filters import filter_names
 from Emilia.database.locks import invalidate_locks
 from Emilia.locales import tr
 from Emilia.utils.cache import blocklist_cache
-from Emilia.utils.chat_context import effective_chat, effective_chat_id
+from Emilia.utils.chat_context import GROUP_CHAT_TYPES, effective_chat, effective_chat_id
 from Emilia.utils.chat_status import is_chat_owner
 from Emilia.utils.command_help import reply_usage
 from Emilia.utils.confirmation import authorize_chat_confirmation, send_confirmation
@@ -21,6 +21,7 @@ from Emilia.utils.decorators import anonadmin_checker
 from Emilia.utils.json_codec import decode_json, encode_json
 from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.message_content import formatted_text, text_value, utf16_length
+from Emilia.utils.rich_content import restore as restore_article
 from Emilia.utils.saved_message import SavedMessageType
 
 MAX_IMPORT_FILE_SIZE = 5 * 1024 * 1024  # 5 MB
@@ -111,6 +112,15 @@ def _validate_saved_message(value, *, allow_empty=False):
     if not isinstance(value, dict):
         raise ValueError("Invalid saved message")
     if allow_empty and not value:
+        return
+    if (
+        value.get("data_type") == SavedMessageType.rich_message.value
+        and type(value["data_type"]) is int
+    ):
+        if not isinstance(value.get("text"), dict):
+            raise ValueError("Missing article text")
+        _validate_text(value["text"])
+        restore_article(value.get("content"))
         return
     if (
         "content" in value
@@ -241,6 +251,8 @@ def _validate_settings(settings):
             raise ValueError("Invalid warning limit")
         if section == "rules":
             _validate_text(value.get("rules"))
+            if "article" in (value.get("rules") or {}):
+                restore_article(value["rules"]["article"])
             if "button_text" in value and not isinstance(value["button_text"], str):
                 raise ValueError("Invalid rules button")
         if section == "welcome":
@@ -270,7 +282,7 @@ async def _resolve_owner_chat(message):
     verify the caller owns it. Returns chat_id, or None after replying with
     an error (caller should just `return` in that case)."""
     chat_id = effective_chat_id(message)
-    if effective_chat(message).type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if effective_chat(message).type not in GROUP_CHAT_TYPES:
         await message.reply_text(tr("errors.group_only"))
         return None
 

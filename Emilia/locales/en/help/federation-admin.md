@@ -1,4 +1,5 @@
 +++
+button = "Fed admins"
 title = "Federation Admin"
 hidden = true
 +++

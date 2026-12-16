@@ -1,4 +1,5 @@
 +++
+button = "Discover"
 title = "Anime discovery"
 hidden = true
 anime = true

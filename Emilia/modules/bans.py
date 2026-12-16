@@ -17,7 +17,12 @@ from Emilia.custom_filter import command, listen
 from Emilia.database.common import atomic_upsert
 from Emilia.locales import tr
 from Emilia.utils.admins import get_time
-from Emilia.utils.chat_context import effective_chat, effective_chat_id
+from Emilia.utils.chat_context import (
+    GROUP_CHAT_TYPES,
+    SUPERGROUP_CHAT_TYPES,
+    effective_chat,
+    effective_chat_id,
+)
 from Emilia.utils.chat_status import (
     bot_has_permission,
     can_restrict_member,
@@ -35,7 +40,7 @@ from Emilia.utils.time import time_converter
 
 
 def _is_group(message):
-    return effective_chat(message).type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    return effective_chat(message).type in GROUP_CHAT_TYPES
 
 
 @log_to_channel
@@ -81,6 +86,8 @@ async def execute_operation(client, event, user_id, name, mode, reason, until):
         values["duration_text"] = get_time(max(0, int(until.timestamp() - time.time())))
     reply_to = None if deleting else (event.reply_to_message_id or event.id)
     text = tr(key, **values)
+    if action == "tban":
+        text += f'\nUntil <tg-time unix="{int(until.timestamp())}">{until:%d %b %H:%M %Z}</tg-time>'
     if deleting:
         try:
             await client.delete_messages(event.chat.id, event.reply_to_message_id)
@@ -112,7 +119,7 @@ async def _ban_target(client, event, mode):
         if user.type != ChatType.CHANNEL:
             await event.reply_text(tr("errors.user_not_found"))
             return None
-        if effective_chat(event).type != ChatType.SUPERGROUP:
+        if effective_chat(event).type not in SUPERGROUP_CHAT_TYPES:
             await event.reply_text(tr("errors.supergroup_only"))
             return None
         if await get_linked_channel(client, effective_chat_id(event), fresh=True) == user.id:
@@ -151,7 +158,7 @@ async def _ban_target(client, event, mode):
 async def _ban_command(client, event, mode):
     if not _is_group(event):
         return await event.reply_text(tr("errors.group_only"))
-    if mode == "unban" and effective_chat(event).type != ChatType.SUPERGROUP:
+    if mode == "unban" and effective_chat(event).type not in SUPERGROUP_CHAT_TYPES:
         return await event.reply_text(tr("errors.supergroup_only"))
     if not await check_user(event, user_id=sender_id(event), privileges="can_restrict_members"):
         return

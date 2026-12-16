@@ -16,6 +16,7 @@ from Emilia.database.blocklists import (
 )
 from Emilia.locales import tr
 from Emilia.modules.warnings.warn import warn
+from Emilia.utils.chat_context import SUPERGROUP_CHAT_TYPES
 from Emilia.utils.chat_status import member_has_permission
 from Emilia.utils.decorators import log_to_channel
 from Emilia.utils.message_actor import actor_user
@@ -151,10 +152,10 @@ async def _apply_sanction(client, chat, user_id, mode, duration):
     if mode == Mode.ban:
         await client.ban_chat_member(chat.id, user_id)
         return "BLOCKLIST_BAN", "checker.user_banned_reason"
-    if mode == Mode.mute and chat.type == ChatType.SUPERGROUP:
+    if mode == Mode.mute and chat.type in SUPERGROUP_CHAT_TYPES:
         await restrict_member(chat.id, user_id, client=client)
         return "BLOCKLIST_MUTE", "checker.user_muted_now_reason"
-    if mode in {Mode.tban, Mode.tmute} and chat.type == ChatType.SUPERGROUP:
+    if mode in {Mode.tban, Mode.tmute} and chat.type in SUPERGROUP_CHAT_TYPES:
         if not isinstance(duration, int) or not 60 <= duration < 366 * 86400:
             raise ValueError("Invalid stored blocklist sanction duration")
         until = datetime.now(UTC) + timedelta(seconds=duration)

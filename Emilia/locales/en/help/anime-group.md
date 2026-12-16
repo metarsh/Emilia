@@ -1,4 +1,5 @@
 +++
+button = "Group setup"
 title = "Anime group settings"
 hidden = true
 anime = true

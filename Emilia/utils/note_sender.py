@@ -22,6 +22,7 @@ from Emilia.utils.note_permissions import (
     privateNote_and_admin_checker,
     strip_note_tags,
 )
+from Emilia.utils.rich_content import personalize
 from Emilia.utils.saved_message import rules_markup, send_saved_message
 
 
@@ -59,7 +60,7 @@ async def SendNoteMessage(
     return await send_saved_message(
         client,
         chat_id,
-        content,
+        personalize(content, message),
         text,
         data_type,
         reply_markup=markup,

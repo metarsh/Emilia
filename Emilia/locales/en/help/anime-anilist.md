@@ -1,4 +1,5 @@
 +++
+button = "Search"
 title = "AniList searches"
 hidden = true
 anime = true
