@@ -1,5 +1,6 @@
 import random
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 from captcha.image import ImageCaptcha
@@ -17,7 +18,6 @@ from Emilia.modules.greetings.utils.random_string_gen import RandomStringGen, ma
 from Emilia.services import captcha
 from Emilia.utils.client_context import bot_username
 from Emilia.utils.executors import run_in_thread
-from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.tasks import finish_cleanup
 
 
@@ -71,18 +71,11 @@ async def textCaptchaRedirect(client, message):
 
 
 @callbackquery(
-    filters=filters.regex("^textc_[A-Za-z0-9_-]{16}:\\d{1,2}$"), access=CallbackAccess(public=True)
+    filters=filters.regex("^textc_[A-Za-z0-9_-]{16}:\\d{1,2}$"), access=captcha.CaptchaAccess()
 )
 async def textCaptchaCallBack(client: Client, callback_query: CallbackQuery):
-    token, index = callback_query.data[6:].split(":")
-    challenge = await captcha.from_callback(client, callback_query, token, {"text", "math"})
-    if not challenge:
-        return
-    index = int(index)
-    if index >= len(challenge.get("choices", [])):
-        return await callback_query.answer(
-            tr("custom_filter.this_button_has_expired"), show_alert=True
-        )
+    challenge = callback_query._captcha_challenge
+    index = int(callback_query.data.rsplit(":", 1)[1])
     await _answer_challenge(
         client,
         challenge,
@@ -98,15 +91,19 @@ async def textCaptchaReply(client, message):
     if (message.text or "").startswith(Config.TRIGGERS):
         return
     prompt = message.reply_to_message
-    if not prompt or not prompt.reply_markup or not message.from_user:
+    if not prompt or not message.from_user:
         return
-    for row in prompt.reply_markup.inline_keyboard:
+    if not prompt.reply_markup and prompt.photo:
+        prompt = await client.get_messages(prompt.chat.id, prompt.id, replies=0)
+    for row in getattr(getattr(prompt, "reply_markup", None), "inline_keyboard", None) or ():
         for button in row:
             match = re.fullmatch(r"textc_([A-Za-z0-9_-]{16}):\d{1,2}", button.callback_data or "")
             if match:
                 challenge = await captcha.from_prompt(
                     client, message.from_user.id, match[1], prompt, {"text", "math"}
                 )
+                if challenge and await captcha.busy(challenge):
+                    return await message.reply_text(tr("captcha.processing"))
                 if challenge:
                     answer = message.text.strip().casefold()
                     if challenge["stage"] == "math" and len(answer) <= 16:
@@ -137,12 +134,29 @@ async def _answer_challenge(client, challenge, answer, actor, prompt, *, callbac
         except RPCError:
             pass
 
+    if captcha.puzzle_stale(challenge):
+        # The old answer belongs to a different image. Don't spend an attempt.
+        try:
+            sent = await dispatch_text_math_captcha(
+                client,
+                challenge["user_id"],
+                challenge["chat_id"],
+                challenge["stage"],
+                challenge=challenge,
+            )
+        except RPCError:
+            return await notify(tr("captcha.retry"))
+        if not sent:
+            return await notify(tr("captcha.processing"))
+        if callback:
+            await notify(tr("captcha.refreshed"))
+        return await _edit_prompt(prompt, tr("captcha.refreshed"))
+
     if not await captcha.claim(challenge):
         return await notify(tr("captcha.processing"))
     try:
         if answer == challenge["answer"]:
             if challenge["rules"]:
-                await notify(tr("text_captcha.you_passed_the_captcha"))
                 sent = await ruleCaptchaButton(
                     client,
                     actor,
@@ -151,6 +165,7 @@ async def _answer_challenge(client, challenge, answer, actor, prompt, *, callbac
                     challenge=challenge,
                 )
                 if sent:
+                    await notify(tr("captcha.accept_rules_prompt"))
                     await _edit_prompt(prompt, tr("captcha.accept_rules_prompt"))
             elif await captcha.complete(client, challenge, claimed=True):
                 key = (
@@ -163,19 +178,22 @@ async def _answer_challenge(client, challenge, answer, actor, prompt, *, callbac
             return
         attempts = challenge["attempts"] + 1
         if attempts >= captcha.MAX_ATTEMPTS:
+            try:
+                await failedAction(
+                    client,
+                    actor,
+                    challenge["user_id"],
+                    challenge["chat_id"],
+                    challenge["welcome_id"],
+                    source=challenge["source"],
+                    challenge=challenge,
+                )
+            finally:
+                # A rejected kick must not grant a fourth attempt.
+                await finish_cleanup(captcha.remove(challenge))
             await notify(tr("text_captcha.you_failed_this_captcha"))
-            await failedAction(
-                client,
-                actor,
-                challenge["user_id"],
-                challenge["chat_id"],
-                challenge["welcome_id"],
-                source=challenge["source"],
-                challenge=challenge,
-            )
-            await captcha.remove(challenge)
             return await _edit_prompt(prompt, tr("text_captcha.you_failed_this_captcha"))
-        await notify(tr("text_captcha.you_have_clicked_on_wrong_captcha_button"))
+        await notify(tr("captcha.attempts_remaining", count=captcha.MAX_ATTEMPTS - attempts))
         try:
             await _edit_prompt(
                 prompt,
@@ -204,7 +222,8 @@ async def dispatch_text_math_captcha(
     if not challenge or challenge["stage"] != mode or not await captcha.claim(challenge):
         return
     try:
-        if challenge.get("rendered"):
+        reuse = challenge.get("rendered") and not captcha.puzzle_stale(challenge)
+        if reuse:
             choices, answer, rendered = (
                 challenge["choices"],
                 challenge["answer"],
@@ -247,9 +266,13 @@ async def dispatch_text_math_captcha(
                 challenge,
                 sent,
                 _keyboard({**challenge, "choices": choices}),
+                private_chat_id=sent.chat.id,
                 choices=choices,
                 answer=answer,
                 rendered=rendered,
+                puzzle_until=challenge["puzzle_until"]
+                if reuse
+                else datetime.now(UTC) + captcha.PUZZLE_TTL,
             ):
                 return sent
             await sent.delete()

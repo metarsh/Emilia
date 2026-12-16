@@ -4,9 +4,7 @@ from Emilia.locales import tr
 from Emilia.utils.chat_context import effective_chat_id
 from Emilia.utils.chat_status import is_user_admin
 from Emilia.utils.decorators import anonadmin_checker
-
-RECAPTCHA_TRUE = ["on", "yes"]
-RECAPTCHA_FALSE = ["off", "no"]
+from Emilia.utils.toggle import parse_toggle
 
 
 @command("recaptcha", chat_scope="supergroup", allow_connected=True)
@@ -17,24 +15,21 @@ async def reCaptcha(client, message):
     if not await is_user_admin(message, chat_id=chat_id, fresh=True):
         return
 
-    if len(message.text.split()) >= 2:
-        command_arg = message.text.split()[1].lower()
-
-        if command_arg in RECAPTCHA_TRUE:
-            await setReCaptcha(chat_id=chat_id, reCaptcha=True)
-            await message.reply(tr("verified_recaptcha.from_now_on_i_ll_ask_the"))
-
-        elif command_arg in RECAPTCHA_FALSE:
-            await setReCaptcha(chat_id=chat_id, reCaptcha=False)
-            await message.reply(tr("verified_recaptcha.i_won_t_ask_the_captcha_to"))
-
-        else:
-            await message.reply(
-                tr("verified_recaptcha.this_isn_t_a_boolean_excpected_one", command_arg=command_arg)
-            )
-
+    words = message.text.split()
+    if len(words) == 1:
+        key = (
+            "verified_recaptcha.recaptcha_enabled_i_m_asking_the"
+            if await isReCaptcha(chat_id)
+            else "verified_recaptcha.recaptcha_disabled_i_m_not_asking_the"
+        )
     else:
-        if await isReCaptcha(chat_id=chat_id):
-            await message.reply(tr("verified_recaptcha.recaptcha_enabled_i_m_asking_the_captcha"))
-        else:
-            await message.reply(tr("verified_recaptcha.recaptcha_disabled_i_m_not_asking_the"))
+        enabled = parse_toggle(words[1].lower()) if len(words) == 2 else None
+        if enabled is None:
+            return await message.reply(tr("verified_recaptcha.this_isn_t_a_boolean_excpected_one"))
+        await setReCaptcha(chat_id=chat_id, reCaptcha=enabled)
+        key = (
+            "verified_recaptcha.from_now_on_i_ll_ask_the"
+            if enabled
+            else "verified_recaptcha.i_won_t_ask_the_captcha_to"
+        )
+    await message.reply(tr(key))

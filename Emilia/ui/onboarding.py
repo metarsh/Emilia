@@ -25,6 +25,7 @@ def home(
     *,
     portrait_url: str | None,
     has_playlists: bool = True,
+    pending: bool = False,
 ) -> Screen:
     if not re.fullmatch(r"[a-zA-Z0-9_]{1,32}", username):
         raise ValueError("Expected a Telegram username without an @ prefix")
@@ -35,6 +36,7 @@ def home(
     media_buttons = [callback(tr("ui.home.anime"), "anime-menu:home")]
     if has_playlists:
         media_buttons.insert(0, callback(tr("start.playlists"), "help:playlists"))
+    extra = [(callback(tr("captcha.pending"), "verify:list:0"),)] if pending else []
     intro_key = "ui.home.intro" if has_playlists else "ui.home.intro_clone"
     return Screen(
         card_text(name, escape(tr(intro_key)), title_url=portrait),
@@ -45,6 +47,7 @@ def home(
                 callback(tr("ui.home.settings"), "gs:groups"),
             ),
             tuple(media_buttons),
+            *extra,
         ),
         preview,
     )
@@ -182,3 +185,20 @@ def group_home(name: str, username: str, chat_id: int) -> Screen:
             ),
         ),
     )
+
+
+def pending_verifications(items, page, has_next):
+    rows = []
+    for item in items:
+        label = " ".join((item.get("chat_title") or "").split()) or str(item["chat_id"])
+        rows.append((callback(label[:48], f"verify:resume:{item['token']}"),))
+    nav = []
+    if page:
+        nav.append(callback("←", f"verify:list:{page - 1}"))
+    if has_next:
+        nav.append(callback("→", f"verify:list:{page + 1}"))
+    if nav:
+        rows.append(tuple(nav))
+    rows.append((callback(tr("buttons.back"), "help:start"),))
+    body = tr("captcha.choose_group" if items else "captcha.none_pending")
+    return Screen(card_text(tr("captcha.pending"), escape(body)), keyboard(*rows))

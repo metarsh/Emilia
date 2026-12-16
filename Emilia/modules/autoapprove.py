@@ -24,7 +24,6 @@ from Emilia.utils.chat_context import effective_chat_id
 from Emilia.utils.chat_status import bot_has_permission, user_has_permission
 from Emilia.utils.decorators import anonadmin_checker, log_to_channel
 from Emilia.utils.http import get
-from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.message_actor import actor_id, actor_name
 
 
@@ -199,17 +198,20 @@ async def autoapprove_handler(client: Client, request: ChatJoinRequest):
         LOGGER.error("Failed to send join-request verification: %s", e)
 
 
-async def _complete_join_request(client, query, stages, success_key):
-    challenge = await captcha.from_callback(client, query, query.data[7:], stages)
-    if not challenge:
-        return
-    if challenge["source"] != "join_request":
-        return await query.answer(tr("custom_filter.this_button_has_expired"), show_alert=True)
+async def _complete_join_request(client, query, success_key):
+    challenge = query._captcha_challenge
     try:
         if challenge["stage"] == "button" and challenge["rules"]:
-            await query.answer()
             if await ruleCaptchaButton(client, query, challenge["chat_id"], 0, challenge=challenge):
-                await query.message.edit_text(tr("captcha.accept_rules_prompt"), reply_markup=None)
+                await query.answer(tr("captcha.accept_rules_prompt"))
+                try:
+                    await query.message.edit_text(
+                        tr("captcha.accept_rules_prompt"), reply_markup=None
+                    )
+                except RPCError:
+                    pass
+            else:
+                await query.answer(tr("captcha.processing"))
             return
         if not await captcha.complete(client, challenge):
             return await query.answer(tr("captcha.processing"))
@@ -221,24 +223,20 @@ async def _complete_join_request(client, query, stages, success_key):
                 await query.message.edit_text(tr(success_key), reply_markup=None)
         except RPCError:
             pass
+    except ValueError:
+        return await query.answer(tr("captcha.review_required"), show_alert=True)
     except (RPCError, PyMongoError, RedisError, OSError) as e:
         await query.answer(tr("autoapprove.failed_to_approve_you_might_have_been"), show_alert=True)
         LOGGER.error("Join-request verification failed: %s", e)
 
 
-@callbackquery(
-    filters=filters.regex("^cjrcap_[A-Za-z0-9_-]{16}$"), access=CallbackAccess(public=True)
-)
+@callbackquery(filters=filters.regex("^cjrcap_[A-Za-z0-9_-]{16}$"), access=captcha.CaptchaAccess())
 async def autoapprove_captcha_callback(client: Client, query: CallbackQuery):
     await _complete_join_request(
-        client, query, {"button"}, "autoapprove.captcha_passed_you_have_been_approved_to"
+        client, query, "autoapprove.captcha_passed_you_have_been_approved_to"
     )
 
 
-@callbackquery(
-    filters=filters.regex("^cjrrul_[A-Za-z0-9_-]{16}$"), access=CallbackAccess(public=True)
-)
+@callbackquery(filters=filters.regex("^cjrrul_[A-Za-z0-9_-]{16}$"), access=captcha.CaptchaAccess())
 async def autoapprove_rules_callback(client: Client, query: CallbackQuery):
-    await _complete_join_request(
-        client, query, {"rules"}, "autoapprove.thank_you_for_agreeing_to_the_rules"
-    )
+    await _complete_join_request(client, query, "autoapprove.thank_you_for_agreeing_to_the_rules")

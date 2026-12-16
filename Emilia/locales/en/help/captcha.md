@@ -21,7 +21,9 @@ I can stop new members from sending messages or adding reactions until they veri
 - Button mode uses the welcome message.
 - Maths and text modes open an image challenge in private. Users have three attempts and can choose an answer or reply to the challenge.
 - You can require rules acceptance after any challenge.
-- Challenges expire after 15 minutes. An admin must review anyone still restricted after that.
+- Lost the welcome message? Send me `/start` privately and choose Pending verifications.
+- After three wrong answers I remove the member or decline the join request.
+- With `/recaptcha off`, only members who have already verified skip the check on rejoining.
 - Use `/connect` to manage settings that support a connected group. For verification before joining, use the Join requests guide.
 
 **Examples:**

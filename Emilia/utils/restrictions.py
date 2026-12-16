@@ -4,6 +4,27 @@ from pyrogram.enums import ChatType
 from pyrogram.types import ChatPermissions
 
 
+def member_permissions(can_send_messages: bool):
+    return ChatPermissions(
+        can_send_messages=can_send_messages,
+        can_send_audios=can_send_messages,
+        can_send_documents=can_send_messages,
+        can_send_photos=can_send_messages,
+        can_send_videos=can_send_messages,
+        can_send_video_notes=can_send_messages,
+        can_send_voice_notes=can_send_messages,
+        can_send_other_messages=can_send_messages,
+        can_send_polls=can_send_messages,
+        can_add_web_page_previews=can_send_messages,
+        can_react_to_messages=can_send_messages,
+        can_edit_tag=can_send_messages,
+        can_change_info=can_send_messages,
+        can_invite_users=can_send_messages,
+        can_pin_messages=can_send_messages,
+        can_manage_topics=can_send_messages,
+    )
+
+
 async def restrict_member(
     chat_id: int,
     user_id: int,
@@ -14,24 +35,7 @@ async def restrict_member(
     permissions: ChatPermissions | None = None,
 ):
     if permissions is None:
-        permissions = ChatPermissions(
-            can_send_messages=can_send_messages,
-            can_send_audios=can_send_messages,
-            can_send_documents=can_send_messages,
-            can_send_photos=can_send_messages,
-            can_send_videos=can_send_messages,
-            can_send_video_notes=can_send_messages,
-            can_send_voice_notes=can_send_messages,
-            can_send_other_messages=can_send_messages,
-            can_send_polls=can_send_messages,
-            can_add_web_page_previews=can_send_messages,
-            can_react_to_messages=can_send_messages,
-            can_edit_tag=can_send_messages,
-            can_change_info=can_send_messages,
-            can_invite_users=can_send_messages,
-            can_pin_messages=can_send_messages,
-            can_manage_topics=can_send_messages,
-        )
+        permissions = member_permissions(can_send_messages)
     if isinstance(until_date, int):
         until_date = datetime.fromtimestamp(until_date, UTC)
     if can_send_messages:

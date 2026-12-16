@@ -9,7 +9,6 @@ from Emilia.custom_filter import callbackquery
 from Emilia.database.rules import get_rules
 from Emilia.locales import tr
 from Emilia.services import captcha
-from Emilia.utils.menu_guard import CallbackAccess
 from Emilia.utils.tasks import finish_cleanup
 
 
@@ -54,7 +53,9 @@ async def ruleCaptchaButton(client, message, chat_id, message_id, *, challenge=N
                 )
         else:
             sent = await client.send_message(private_chat_id, rules)
-        if await captcha.publish_prompt(challenge, sent, keyboard, stage="rules"):
+        if await captcha.publish_prompt(
+            challenge, sent, keyboard, stage="rules", private_chat_id=sent.chat.id
+        ):
             return sent
         await sent.delete()
     except BaseException:
@@ -64,14 +65,10 @@ async def ruleCaptchaButton(client, message, chat_id, message_id, *, challenge=N
 
 
 @callbackquery(
-    filters=filters.regex("^captcharule_[A-Za-z0-9_-]{16}$"), access=CallbackAccess(public=True)
+    filters=filters.regex("^captcharule_[A-Za-z0-9_-]{16}$"), access=captcha.CaptchaAccess()
 )
 async def captchaRules(client: Client, callback_query: CallbackQuery):
-    challenge = await captcha.from_callback(
-        client, callback_query, callback_query.data[12:], {"rules"}
-    )
-    if not challenge:
-        return
+    challenge = callback_query._captcha_challenge
     try:
         if not await captcha.complete(client, challenge):
             return await callback_query.answer(tr("captcha.processing"))

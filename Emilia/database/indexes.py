@@ -238,6 +238,9 @@ INDEXES = (
         "clone_payments", (("user_id", 1), ("created_at", -1)), "user_id_1_created_at_-1", {}
     ),
     IndexSpec("clone_operations", (("expires_at", 1),), "expires_at_1", {"expireAfterSeconds": 0}),
+    IndexSpec(
+        "captcha_challenges", (("bot_id", 1), ("user_id", 1), ("chat_id", 1)), "pending_by_user", {}
+    ),
     IndexSpec("captcha_challenges", (("token", 1),), "token_1", {"unique": True}),
     IndexSpec(
         "captcha_challenges",

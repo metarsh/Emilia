@@ -18,15 +18,17 @@ from Emilia.database.welcome import (
 from Emilia.locales import tr
 from Emilia.modules.greetings.captcha import button_captcha, text_captcha
 from Emilia.modules.greetings.group_onboarding import send_group_onboarding
+from Emilia.modules.greetings.utils.actions import owns_restriction
 from Emilia.services import captcha
 from Emilia.services.outbound import automatic_send
 from Emilia.utils.auth import is_dev, is_owner
 from Emilia.utils.button_gen import button_markdown_parser
-from Emilia.utils.chat_status import bot_has_permission, is_user_admin
+from Emilia.utils.chat_status import bot_has_permission, is_user_admin, member_is_present
 from Emilia.utils.client_context import bot_id
 from Emilia.utils.decorators import leavemute, log_to_channel
 from Emilia.utils.logging import log_bot_join
-from Emilia.utils.restrictions import restrict_member
+from Emilia.utils.restrictions import member_permissions, restrict_member
+from Emilia.utils.tasks import finish_cleanup
 from Emilia.utils.welcome_format import DefaultWelcomeFillings
 from Emilia.utils.welcome_sender import SendWelcomeMessage
 from Emilia.utils.write_guard import MUTED_CHAT_ERRORS
@@ -36,26 +38,34 @@ from Emilia.utils.write_guard import MUTED_CHAT_ERRORS
 @leavemute
 @log_to_channel
 async def NewMemeber(client: Client, message: ChatMemberUpdated):
+    challenge = None
     try:
-        if (
-            message.new_chat_member
-            and message.new_chat_member.status
-            not in {
-                ChatMemberStatus.BANNED,
-                ChatMemberStatus.LEFT,
-                ChatMemberStatus.RESTRICTED,
-            }
-            and (
-                not message.old_chat_member
-                or message.old_chat_member.status
-                in {ChatMemberStatus.LEFT, ChatMemberStatus.BANNED}
-            )
-        ):
-            pass
-        else:
-            return
-
         chat_id = message.chat.id
+        old, new = message.old_chat_member, message.new_chat_member
+        member = new or old
+        if not member:
+            return
+        user_id = member.user.id
+        restricted = new is not None and new.status == ChatMemberStatus.RESTRICTED
+        our_mute = restricted and getattr(new.restricted_by, "id", None) == bot_id(client)
+        if not member_is_present(new):
+            if user_id == bot_id(client):
+                await captcha.bot_left(client, chat_id)
+            elif our_mute:
+                await captcha.left_restricted(client, chat_id, user_id)
+            else:
+                await captcha.invalidate(client, chat_id, user_id)
+            return
+        if restricted and not our_mute:
+            await captcha.invalidate(client, chat_id, user_id)
+            return
+        if member_is_present(old):
+            if not restricted and old.status == ChatMemberStatus.RESTRICTED:
+                await captcha.invalidate(client, chat_id, user_id)
+            return
+        if restricted and not await captcha.retained_mute(client, chat_id, user_id):
+            # A moderator may have used Emilia to mute them for another reason.
+            return
 
         if await GetCleanWelcome(chat_id):
             CleanWelcomeMessageID = await GetCleanWelcomeMessage(chat_id)
@@ -69,9 +79,7 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
                 except (RPCError, OSError) as e:
                     LOGGER.error(f"[Welcome Debug] Failed to delete old welcome message: {e}")
 
-        NewUserJson = message.new_chat_member.user if message.new_chat_member else message.from_user
-
-        user_id = NewUserJson.id
+        NewUserJson = new.user
 
         # Emilia Welcome stuffs
         if user_id == bot_id(client):
@@ -98,11 +106,10 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
             return "WELCOME_DEV", user_id, NewUserJson.first_name
 
         CaptchaButton = None
-        challenge = None
         needs_captcha = False
         completing_join_request = False
         policy = await get_captcha_policy(chat_id, user_id)
-        if policy["enabled"]:
+        if policy["enabled"] and not getattr(NewUserJson, "is_bot", False):
             needs_captcha = not await is_user_admin(
                 message, user_id=user_id, chat_id=chat_id, silent=True
             ) and (policy["reverify"] or not policy["verified"])
@@ -115,22 +122,34 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
         if needs_captcha and await bot_has_permission(
             message, privileges="can_restrict_members", silent=True
         ):
+            mode, label = policy["mode"], policy["label"]
             try:
-                # Restriction invalidates older challenges, so create this one
-                # only after the restriction succeeds.
-                await restrict_member(chat_id, user_id, client=client)
+                # Store the challenge before muting, serialized with /mute and /unmute.
+                async with captcha.member_restriction_claim(chat_id, user_id):
+                    if restricted and not await captcha.retained_mute(client, chat_id, user_id):
+                        return
+                    challenge = await captcha.begin(
+                        client,
+                        chat_id,
+                        user_id,
+                        mode,
+                        rules=policy["rules"],
+                        chat_title=message.chat.title,
+                    )
+                    try:
+                        if not restricted:
+                            await client.restrict_chat_member(
+                                chat_id, user_id, member_permissions(False)
+                            )
+                    except RPCError:
+                        await captcha.remove(challenge)
+                        challenge = None
+                        raise
             except (RPCError, PyMongoError, RedisError, OSError) as e:
-                LOGGER.error(f"[Welcome Debug] Failed to restrict user: {e}")
+                LOGGER.warning("Could not start verification in %s: %s", chat_id, e)
+                await client.send_message(chat_id, tr("captcha.unavailable"))
+                return
             else:
-                mode, label = policy["mode"], policy["label"]
-                challenge = await captcha.begin(
-                    client,
-                    chat_id,
-                    user_id,
-                    mode,
-                    rules=policy["rules"],
-                    chat_title=message.chat.title,
-                )
                 builder = (
                     button_captcha.CaptchaButton if mode == "button" else text_captcha.textCaptcha
                 )
@@ -138,7 +157,16 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
                     chat_id, user_id, client=client, challenge=challenge, label=label
                 )
         else:
-            if not completing_join_request:
+            if restricted and not needs_captcha:
+                async with captcha.member_restriction_claim(chat_id, user_id):
+                    if await captcha.retained_mute(client, chat_id, user_id) and owns_restriction(
+                        client, await client.get_chat_member(chat_id, user_id)
+                    ):
+                        await restrict_member(
+                            chat_id, user_id, client=client, can_send_messages=True
+                        )
+                        await captcha.invalidate(client, chat_id, user_id)
+            elif not restricted and not completing_join_request:
                 await captcha.invalidate(client, chat_id, user_id)
             if needs_captcha:
                 await client.send_message(chat_id, tr("new_member.i_haven_t_got_the_rights_to"))
@@ -177,25 +205,60 @@ async def NewMemeber(client: Client, message: ChatMemberUpdated):
                 if not CaptchaButton:
                     return
                 raise RuntimeError("The welcome message was not sent")
+            await SetNewMemMessageIDs(
+                chat_id, WelcomeSentMessage, challenge=challenge, buttons=CaptchaButton
+            )
         except MUTED_CHAT_ERRORS:
             return
         except Exception as e:
-            LOGGER.error(f"[Welcome Debug] Failed to send welcome message: {e}")
-            if CaptchaButton:
+            if CaptchaButton and not challenge.get("prompt_message_id"):
+                LOGGER.warning(
+                    "Sending standalone verification in %s after %s", chat_id, type(e).__name__
+                )
                 await _send_captcha_prompt(client, chat_id, CaptchaButton, challenge)
+            else:
+                LOGGER.error(f"[Welcome Debug] Failed to send welcome message: {e}")
             return
-        await SetNewMemMessageIDs(
-            chat_id, WelcomeSentMessage, challenge=challenge, buttons=CaptchaButton
-        )
     except MUTED_CHAT_ERRORS:
         return
     except Exception as e:
         LOGGER.error(f"[Welcome Debug] Unexpected error in NewMemeber: {e}")
 
+    finally:
+        if challenge and not challenge.get("prompt_message_id"):
+            await finish_cleanup(_undo_unpublished(client, challenge))
+
+
+async def _undo_unpublished(client, challenge):
+    chat_id, user_id = challenge["chat_id"], challenge["user_id"]
+    async with captcha.member_restriction_claim(chat_id, user_id):
+        if not await captcha.claim(challenge):
+            return
+        try:
+            member = await client.get_chat_member(chat_id, user_id)
+            if (
+                member.status == ChatMemberStatus.RESTRICTED
+                and getattr(member.restricted_by, "id", None) == bot_id(client)
+                and await captcha.is_current(challenge)
+            ):
+                await restrict_member(chat_id, user_id, client=client, can_send_messages=True)
+            await captcha.remove(challenge)
+        except BaseException:
+            await captcha.release(challenge)
+            raise
+
 
 async def _send_captcha_prompt(client, chat_id, buttons, challenge):
-    sent = await client.send_message(chat_id, tr("captcha.member_prompt"))
-    await SetNewMemMessageIDs(chat_id, sent, challenge=challenge, buttons=buttons)
+    # Some welcome media cannot be edited. Send a standalone keyboard in one RPC.
+    sent = await client.send_message(
+        chat_id,
+        tr("captcha.member_prompt", user_id=challenge["user_id"]),
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    if await captcha.bind_prompt(challenge, sent, welcome_id=sent.id):
+        await SetNewMemMessageIDs(chat_id, sent)
+    else:
+        await sent.delete()
 
 
 async def SetNewMemMessageIDs(chat_id, sent, *, challenge=None, buttons=None):

@@ -34,6 +34,7 @@ from Emilia.modules.music.playlist.deeplink import (
 from Emilia.modules.notes.private_notes import note_redirect
 from Emilia.modules.requests import request_redirect
 from Emilia.modules.rules.rules import rulesRedirect
+from Emilia.services.captcha import has_pending
 from Emilia.ui.message import public_web_url
 from Emilia.ui.onboarding import group_home, home
 from Emilia.utils.anime import AUTH_USERS, get_btns
@@ -51,7 +52,7 @@ def _hanabi_button():
     )
 
 
-async def build_start_message(client):
+async def build_start_message(client, user_id):
     current_bot_id = int(client.bot_token.split(":", 1)[0])
     picture = await db.startpic.find_one({"bot_id": current_bot_id}, {"url": 1, "file_id": 1}) or {}
     username = bot_username(client)
@@ -61,12 +62,13 @@ async def build_start_message(client):
         username,
         portrait_url=custom_url if public_web_url(custom_url) else Config.START_PIC,
         has_playlists=not getattr(client, "is_clone", False),
+        pending=await has_pending(client, user_id),
     )
     return screen, picture.get("file_id")
 
 
 async def show_home(client, message, *, edit=False):
-    screen, photo = await build_start_message(client)
+    screen, photo = await build_start_message(client, message.chat.id)
     if photo:
         try:
             if edit:

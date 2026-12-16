@@ -205,7 +205,9 @@ async def main() -> None:
         start_logging()
         await _wait_for_storage(db, redis_client)
         from Emilia.database.indexes import ensure_indexes
+        from Emilia.services.captcha import preserve_pending
 
+        await preserve_pending(db)
         await ensure_indexes(db)
         from Emilia.custom_filter import flush_pending_handlers
         from Emilia.database.users import WRITE_BUFFER

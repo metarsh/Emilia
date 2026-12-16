@@ -51,22 +51,11 @@ async def welcomeformat(message, chat_id, noformat=True):
     welcome = "true" if await GetWelcomemessageOnOff(chat_id) else "false"
     clean = "true" if await GetCleanService(chat_id) else "false"
     if await isGetCaptcha(chat_id):
-        captcha_mode, captcha_text, captcha_kick_time = await GetCaptchaSettings(chat_id)
-
-        if captcha_mode is None:
-            captcha_mode = "button"
-
-        if captcha_text is None:
-            captcha_text = tr("welcome.click_here_prove_re_human")
-
-        if captcha_kick_time is None:
-            captcha_kick_time = "disabled"
-
+        captcha_mode, captcha_text, _ = await GetCaptchaSettings(chat_id)
         captcha = tr(
             "welcome.current_captcha_mode_captcha_button_will_say_captcha",
             captcha_mode=captcha_mode,
             captcha_text=captcha_text,
-            captcha_kick_time=captcha_kick_time,
         )
     else:
         captcha = tr("welcome.captchas_disabled")
